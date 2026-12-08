@@ -1,0 +1,70 @@
+:root[data-style="swiss"] {
+  --paper:#f9f7ef; --canvas:var(--paper); --stage:var(--paper); --ink:#232e29; --muted:#58635b;
+  --strong:#39443b; --line:#c7cbbc; --raised:#fffdf5; --accent:#304f94; --accent-soft:#e2e8f2;
+  --binding:#253c36; --endpaper:#435b50; --index-ink:#f0f3e8; --index-muted:#d4dfd3; --subtitle-ink:#384c42; --rule:#a7b1a1;
+}
+:root[data-style="swiss"][data-theme="graphite"] {
+  --paper:#232b29; --canvas:var(--paper); --stage:var(--paper); --ink:#dfe3d6; --muted:#b4bdb2;
+  --strong:#a5afa1; --line:#49554c; --raised:#2a332e; --accent:#a9bee7; --accent-soft:#37475a;
+  --binding:#1c322d; --endpaper:#2b3c34; --index-ink:#d8e1d4; --index-muted:#bfcdbf; --subtitle-ink:#d8e1d4; --rule:#536155;
+  --reading-paper:var(--paper); --reading-ink:var(--ink); --reading-muted:var(--muted);
+}
+@media(min-width:901px) {
+  :where(:root[data-style="swiss"]) .app-shell[data-view] > .folio-rail {
+    background:linear-gradient(to right,var(--binding) 0 4px,transparent 4px),
+      linear-gradient(to bottom,var(--binding) 0 214px,var(--endpaper) 338px);
+    border-right:1px solid color-mix(in srgb,var(--endpaper) 94%,var(--index-muted));
+    padding-inline:23px 19px;
+  }
+  :where(:root[data-style="swiss"]) .folio-rail .brand { letter-spacing:-.035em; }
+  :where(:root[data-style="swiss"]) .folio-outline { border:0; margin-top:31px; padding-top:27px; }
+  :where(:root[data-style="swiss"]) .folio-outline h2 { color:var(--index-muted); font-weight:550; }
+  :where(:root[data-style="swiss"]) #text-chapters { gap:10px; }
+  :where(:root[data-style="swiss"]) #text-chapters button { position:relative; padding:2px 3px 2px 8px; font:16px/1.32 Baskerville,"Songti SC",serif; color:var(--index-ink); border-left-color:transparent; text-align:start; }
+  :where(:root[data-style="swiss"]) #text-chapters [aria-current] { color:var(--index-ink); border-color:var(--index-ink); }
+  :where(:root[data-style="swiss"]) #text-chapters button:has(.chapter-number) { display:grid; grid-template-columns:20px 1fr; align-items:baseline; gap:3px; }
+  :where(:root[data-style="swiss"]) .chapter-number { color:var(--index-muted); font:11px/1.5 ui-monospace,Menlo,monospace; font-variant-numeric:tabular-nums; }
+  :where(:root[data-style="swiss"]) .folio-rail .rail-theme { color:var(--index-muted); }
+  :where(:root[data-style="swiss"]) .app-shell .reader-layout:has(.document-content) .assistant-panel[data-kind="note"] { padding-left:14px; border:0; }
+  :where(:root[data-style="swiss"]) .assistant-panel[data-kind="note"] #margin-label { display:flex; align-items:center; gap:8px; }
+  :where(:root[data-style="swiss"]) .assistant-panel[data-kind="note"] #margin-label::before { content:""; display:block; width:27px; height:2px; background:var(--accent); flex:none; }
+}
+:where(:root[data-style="swiss"]) #document-content.document-content:not(.pdf-pages):not(.ppt-slides) > :is(.reading-block,.document-section,h1,.document-kicker,.document-byline,.document-subtitle,.pdf-warning) { max-width:min(100%,calc(var(--body-size,18px) * 40)); }
+:where(:root[data-style="swiss"]) #document-content.document-content h1 { font-size:clamp(36px,4.4vw,66px); letter-spacing:-.045em; line-height:1.07; text-wrap:balance; }
+:where(:root[data-style="swiss"]) #document-content.document-content h1:has(em) { font-size:clamp(32px,3.35vw,50px); line-height:1.06; letter-spacing:-.035em; }
+:where(:root[data-style="swiss"]) #document-content.document-content h1 em { font:italic clamp(58px,6.65vw,97px)/.97 Baskerville,Georgia,serif; letter-spacing:-.053em; margin-left:-.025em; }
+:where(:root[data-style="swiss"]) #document-content.document-content .document-subtitle { font-size:16px; letter-spacing:.025em; }
+:where(:root[data-style="swiss"]) #document-content.document-content .document-byline { padding-bottom:19px; margin-bottom:26px; border-bottom-color:var(--rule); }
+:where(:root[data-style="swiss"]) #document-content.document-content .document-section { font-size:clamp(23px,1.95vw,30px); }
+:where(:root[data-style="swiss"]) #document-content .document-section:has(.chapter-number) { display:flex; gap:12px; align-items:baseline; }
+:where(:root[data-style="swiss"]) #document-content .document-section .chapter-number { font-size:12px; color:var(--muted); }
+:where(:root[data-style="swiss"]) #document-content .document-kicker::before { height:2px; width:21px; }
+:where(:root[data-style="swiss"]) #document-content.document-content .document-paragraph { font-family:"Iowan Old Style",Georgia,"Songti SC",serif; font-size:var(--body-size,18px); line-height:calc(var(--body-leading,1.85) - .07); }
+:where(:root[data-style="swiss"]) #document-content.document-content h1[data-script="han"] { font:500 clamp(32px,3.2vw,46px)/1.4 "Songti SC",serif; letter-spacing:.012em; }
+:where(:root[data-style="swiss"]) #document-content.document-content .document-paragraph[data-script="han"] { font:normal var(--body-size,18px)/var(--body-leading,1.85) "Songti SC",serif; text-wrap:pretty; }
+:where(:root[data-style="swiss"]) .folio-definition .answer-title { font:italic 36px/1.12 Baskerville,"Songti SC",serif; color:var(--ink); }
+:where(:root[data-style="swiss"]) .folio-definition .folio-copy { font-size:16px; line-height:1.8; color:var(--ink); }
+:where(:root[data-style="swiss"]) .folio-definition small { font-size:12px; }
+:where(:root[data-style="swiss"]) #library-view.single-document .resume-reading { border-top-color:var(--rule); }
+:where(:root[data-style="swiss"]) #library-view .resume-action { color:var(--accent); background:transparent; padding:6px 0; border-radius:0; border-bottom:1px solid currentColor; gap:12px; font-weight:550; }
+:root[data-style="swiss"] .resume-thumbnail .document-cover { background:#304d70; box-shadow:inset 4px 0 #233c59,inset 5px 0 #96a8b7; padding-left:14px; }
+:root[data-style="swiss"] .resume-thumbnail .cover-art {
+  left:5px; right:0; width:auto; bottom:29px; height:33%; transform:none; border:0; border-radius:0; opacity:.9;
+  background:repeating-radial-gradient(ellipse 104% 140% at 12% 153%,transparent 0 4px,#cbd5d5 4.4px 5px,transparent 5.4px 8.5px);
+}
+:root[data-style="swiss"] .resume-thumbnail .cover-art i,:root[data-style="swiss"] .resume-thumbnail .cover-art::after { display:none; }
+@media(max-width:900px) {
+  :where(:root[data-style="swiss"]) .app-shell[data-view] > .folio-rail { background:var(--binding); }
+  :where(:root[data-style="swiss"]) #assistant-sheet[open] { border-radius:8px 8px 0 0; box-shadow:0 -4px 24px #192b2118; }
+  :where(:root[data-style="swiss"]) #assistant-sheet::backdrop { background:#202a263b; }
+  :where(:root[data-style="swiss"]) #assistant-sheet .folio-definition .answer-title { font-size:31px; }
+}
+@media(max-width:550px) {
+  :where(:root[data-style="swiss"]) #document-content.document-content h1:has(em) { font-size:34px; }
+  :where(:root[data-style="swiss"]) #document-content.document-content h1 em { font-size:61px; }
+  :where(:root[data-style="swiss"]) #document-content.document-content .document-section { font-size:24px; }
+}
+
+:where(:root[data-style="swiss"]) #document-content .title-subtitle { display:block; margin-top:.12em; font-size:.78em; color:var(--subtitle-ink); line-height:1.32; text-wrap:balance; }
+/* Keep legacy selection and highlight offsets while closing an artificial gap between Han sentences. */
+:where(:root[data-style="swiss"]) .sentence-join { font-size:0; }

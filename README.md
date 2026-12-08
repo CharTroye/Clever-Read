@@ -4,7 +4,7 @@
 
 解读依据语境确定含义，并可补充原文未定义概念的通用知识。回答区分本文语境与知识补充，提供原文定位以便核对。
 
-![Clever Read 阅读界面](screenshots/marginalia-0140.png)
+![Clever Read 阅读界面](screenshots/title-page-0141.png)
 
 ## 功能
 

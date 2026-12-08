@@ -480,6 +480,36 @@ function gotoTextChapter(index) {
 
 $('#compact-chapters').addEventListener('change', e => gotoTextChapter(e.target.value));
 
+const hanCharacter = /\p{Script=Han}/u;
+
+function chapterLabel(name) {
+  const numbered = /^(\d{2})(\s+)(.+)$/u.exec(name);
+  if (!numbered) return escape(name);
+  return `<span class="chapter-number">${numbered[1]}</span>${numbered[2]}<span>${escape(numbered[3])}</span>`;
+}
+
+function readingTitle(doc) {
+  if (doc.id === sampleDocument.id) return '<h1>Understanding <em>Attention</em></h1>';
+  if (!hanCharacter.test(doc.title)) return `<h1>${escape(doc.title)}</h1>`;
+  const parts = /^(.{2,16}：)(.{5,})$/u.exec(doc.title);
+  const title = parts ? escape(parts[1]) + `<span class="title-subtitle">${escape(parts[2])}</span>` : escape(doc.title);
+  return `<h1 data-script="han">${title}</h1>`;
+}
+
+function readingSentences(block) {
+  const segments = sentenceSegments(block);
+  let end = 0;
+  return segments.map(({ id, text }, i) => {
+    const start = block.text.indexOf(text, end);
+    let gap = i ? ' ' : '';
+    if (i && start === end && /[。！？；][”’」』]?$/.test(segments[i - 1].text) && /^[“‘「『（\p{Script=Han}]/u.test(text)) {
+      gap = '<span class="sentence-join"> </span>';
+    }
+    if (start >= 0) end = start + text.length;
+    return gap + `<span data-sentence="${escape(id)}">${annotateTerms(text)}</span>`;
+  }).join('');
+}
+
 function renderText() {
   let lastSection = null;
   let body = '';
@@ -487,22 +517,22 @@ function renderText() {
   for (const block of active.blocks) {
     if (block.section !== lastSection) {
       sections.push(block.section);
-      body += `<h2 class="document-section">${escape(block.section)}</h2>`;
+      body += `<h2 class="document-section">${chapterLabel(block.section)}</h2>`;
       lastSection = block.section;
     }
     if (block.heading) continue;
     const pageAttribute = block.page ? ` data-page="${Number(block.page)}"` : '';
-    body += block.unreadable ? `<p class="pdf-warning"${pageAttribute}>${escape(block.text)}</p>` : `<section class="reading-block"${pageAttribute}><div class="block-tools"><button type="button" data-reading-action="focus" data-block-id="${escape(block.id)}" aria-label="聚焦 ${escape(block.section)} 的段落" title="聚焦段落">${icon('focus')}</button><button type="button" data-reading-action="quote" data-block-id="${escape(block.id)}" aria-label="引用 ${escape(block.section)} 的段落" title="加入引用">${icon('copy')}</button></div><p class="document-paragraph" data-block="${escape(block.id)}" data-section="${escape(block.section)}">${sentenceSegments(block).map(s => `<span data-sentence="${escape(s.id)}">${annotateTerms(s.text)}</span>`).join(' ')}</p></section>`;
+    body += block.unreadable ? `<p class="pdf-warning"${pageAttribute}>${escape(block.text)}</p>` : `<section class="reading-block"${pageAttribute}><div class="block-tools"><button type="button" data-reading-action="focus" data-block-id="${escape(block.id)}" aria-label="聚焦 ${escape(block.section)} 的段落" title="聚焦段落">${icon('focus')}</button><button type="button" data-reading-action="quote" data-block-id="${escape(block.id)}" aria-label="引用 ${escape(block.section)} 的段落" title="加入引用">${icon('copy')}</button></div><p class="document-paragraph"${hanCharacter.test(block.text) ? ' data-script="han"' : ''} data-block="${escape(block.id)}" data-section="${escape(block.section)}">${readingSentences(block)}</p></section>`;
   }
   const hasChapters = sections.length > 1 && active.type !== 'pdf';
   $('.folio-outline').hidden = !hasChapters;
   $('#compact-chapters').hidden = !hasChapters;
-  $('#text-chapters').innerHTML = hasChapters ? sections.map((name,i) => `<button type="button" data-text-chapter="${i}">${escape(name)}</button>`).join('') : '';
+  $('#text-chapters').innerHTML = hasChapters ? sections.map((name,i) => `<button type="button" data-text-chapter="${i}">${chapterLabel(name)}</button>`).join('') : '';
   $('#compact-chapters').innerHTML = hasChapters ? sections.map((name,i) => `<option value="${i}">${escape(name)}</option>`).join('') : '';
   const chars = active.blocks.reduce((n, b) => n + b.text.length, 0);
   const minutes = Math.max(1, Math.ceil(chars / 950));
   $('#document-content').className = 'document-content';
-  $('#document-content').innerHTML = `<div class="document-kicker"><span class="doc-type-pill">${active.type === 'sample' ? '教学示例' : escape(active.type.toUpperCase())}</span><span>在原文里理解与提问</span></div><h1>${active.id === sampleDocument.id ? 'Understanding <em>Attention</em>' : escape(active.title)}</h1>${active.subtitle ? `<p class="document-subtitle">${escape(active.subtitle)}</p>` : ''}<div class="document-byline"><span>${icon('file')}${escape(active.author || (active.type === 'docx' ? 'Word 正文 · 流式阅读' : '本地文档'))}</span><span>${icon('clock')}约 ${minutes} 分钟</span>${active.pages ? `<span>${active.pages} 页</span>` : ''}</div><div class="reading-hint">${icon('sparkles')}点击词语查看解释，或选中一句话对原文提问。</div>${active.type === 'pdf' ? '<div class="pdf-warning">流式阅读可能改变双栏与公式顺序，可切换“原版”核对排版。</div>' : ''}${body}`;
+  $('#document-content').innerHTML = `<div class="document-kicker"><span class="doc-type-pill">${active.type === 'sample' ? '教学示例' : escape(active.type.toUpperCase())}</span><span>在原文里理解与提问</span></div>${readingTitle(active)}${active.subtitle ? `<p class="document-subtitle">${escape(active.subtitle)}</p>` : ''}<div class="document-byline"><span>${icon('file')}${escape(active.author || (active.type === 'docx' ? 'Word 正文 · 流式阅读' : '本地文档'))}</span><span>${icon('clock')}约 ${minutes} 分钟</span>${active.pages ? `<span>${active.pages} 页</span>` : ''}</div><div class="reading-hint">${icon('sparkles')}点击词语查看解释，或选中一句话对原文提问。</div>${active.type === 'pdf' ? '<div class="pdf-warning">流式阅读可能改变双栏与公式顺序，可切换“原版”核对排版。</div>' : ''}${body}`;
   updateChapterMarker();
 }
 
