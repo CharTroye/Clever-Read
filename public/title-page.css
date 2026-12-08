@@ -1,16 +1,22 @@
+:root {
+  --binding:#253c36; --endpaper:#435b50; --index-ink:#f0f3e8; --index-muted:#d4dfd3;
+}
+:root[data-theme="graphite"] {
+  --binding:#1c322d; --endpaper:#354c3f; --index-ink:#d8e1d4; --index-muted:#bfcdbf;
+}
 :root[data-style="swiss"] {
   --paper:#f9f7ef; --canvas:var(--paper); --stage:var(--paper); --ink:#232e29; --muted:#58635b;
   --strong:#39443b; --line:#c7cbbc; --raised:#fffdf5; --accent:#304f94; --accent-soft:#e2e8f2;
-  --binding:#253c36; --endpaper:#435b50; --index-ink:#f0f3e8; --index-muted:#d4dfd3; --subtitle-ink:#384c42; --rule:#a7b1a1;
+  --subtitle-ink:#384c42; --rule:#a7b1a1;
 }
 :root[data-style="swiss"][data-theme="graphite"] {
   --paper:#232b29; --canvas:var(--paper); --stage:var(--paper); --ink:#dfe3d6; --muted:#b4bdb2;
   --strong:#a5afa1; --line:#49554c; --raised:#2a332e; --accent:#a9bee7; --accent-soft:#37475a;
-  --binding:#1c322d; --endpaper:#2b3c34; --index-ink:#d8e1d4; --index-muted:#bfcdbf; --subtitle-ink:#d8e1d4; --rule:#536155;
+  --subtitle-ink:#d8e1d4; --rule:#536155;
   --reading-paper:var(--paper); --reading-ink:var(--ink); --reading-muted:var(--muted);
 }
 @media(min-width:901px) {
-  :where(:root[data-style="swiss"]) .app-shell[data-view] > .folio-rail {
+  .app-shell[data-view] > .folio-rail {
     background:linear-gradient(to right,var(--binding) 0 4px,transparent 4px),
       linear-gradient(to bottom,var(--binding) 0 214px,var(--endpaper) 338px);
     border-right:1px solid color-mix(in srgb,var(--endpaper) 94%,var(--index-muted));
@@ -54,7 +60,7 @@
 }
 :root[data-style="swiss"] .resume-thumbnail .cover-art i,:root[data-style="swiss"] .resume-thumbnail .cover-art::after { display:none; }
 @media(max-width:900px) {
-  :where(:root[data-style="swiss"]) .app-shell[data-view] > .folio-rail { background:var(--binding); }
+  .app-shell[data-view] > .folio-rail { background:linear-gradient(100deg,var(--binding) 18%,var(--endpaper)); }
   :where(:root[data-style="swiss"]) #assistant-sheet[open] { border-radius:8px 8px 0 0; box-shadow:0 -4px 24px #192b2118; }
   :where(:root[data-style="swiss"]) #assistant-sheet::backdrop { background:#202a263b; }
   :where(:root[data-style="swiss"]) #assistant-sheet .folio-definition .answer-title { font-size:31px; }
@@ -68,3 +74,39 @@
 :where(:root[data-style="swiss"]) #document-content .title-subtitle { display:block; margin-top:.12em; font-size:.78em; color:var(--subtitle-ink); line-height:1.32; text-wrap:balance; }
 /* Keep legacy selection and highlight offsets while closing an artificial gap between Han sentences. */
 :where(:root[data-style="swiss"]) .sentence-join { font-size:0; }
+
+/* The same outline moves between the desktop rail and the compact reading drawer. */
+#outline-panel {
+  --ink:var(--index-ink); --muted:var(--index-muted); --line:#ffffff40; --accent:#d6e6fa;
+  --paper:#ffffff16; color:var(--ink); background:linear-gradient(var(--binding),var(--endpaper) 150px);
+}
+#outline-panel input, #outline-panel button { color:var(--ink); }
+#outline-panel input::placeholder { color:var(--muted); }
+#outline-panel :focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+@media(min-width:901px) {
+  .app-shell[data-view="reader"] .folio-rail > #outline-panel:not(.hidden) {
+    display:flex; position:static; width:auto; min-width:0; min-height:0; flex:1; overflow:hidden;
+    margin:24px -8px 0; background:transparent; border:0; box-shadow:none; contain:none;
+  }
+  .app-shell .folio-rail > #outline-panel > * { width:auto; min-width:0; }
+  .folio-rail #outline-panel .outline-heading { padding:0 6px 5px; }
+  .folio-rail #outline-panel .outline-search { margin:0 5px 8px; }
+  .folio-rail #outline-panel nav { padding:0 0 6px; }
+  .folio-rail #outline-panel footer { padding:6px; }
+  .folio-rail #outline-panel .outline-description { display:none; }
+  .app-shell:not([data-view="reader"]) .folio-rail > #outline-panel { display:none; }
+}
+@media(max-width:900px) {
+  .app-shell[data-view="reader"][data-immersive="true"] { grid-template-rows:auto auto minmax(0,1fr) auto; }
+  .app-shell[data-immersive="true"] #reader-workspace > #outline-panel:not(.hidden) {
+    position:absolute; z-index:8; inset:0 auto 0 0; width:min(280px,85%); max-height:100%; border-radius:0;
+    box-shadow:5px 0 16px #0003;
+  }
+}
+
+.pdf-page .textLayer ::highlight(read-peek), .pdf-page .textLayer ::highlight(read-selection) {
+  color:transparent; background-color:#90b2ec66;
+}
+.pdf-page .textLayer ::selection { color:transparent; }
+#outline-panel nav > .chapter-link { width:100%; }
+.term-peek-actions { flex-wrap:wrap; }

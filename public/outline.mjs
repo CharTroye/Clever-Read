@@ -77,6 +77,24 @@ export function mergeOutline(entries, pages) {
   }).sort((a, b) => a.page - b.page || a.level - b.level).slice(0, 800).map((item, index) => ({ ...item, id: 'chapter-' + index, level: Math.max(1, Math.min(3, Math.round(Number(item.level) || 1))) }));
 }
 
+// Only use explicit headings with physical page evidence; other PDFs use page navigation.
+export function localPdfChapters(samples = [], pages) {
+  const entries = [], seen = new Set();
+  for (const { page, text } of samples) {
+    const lines = String(text || '').split('\n');
+    if (lines.slice(0, 8).some(line => /^(?:目\s*录|(?:table of )?contents)$/i.test(line.trim()))) continue;
+    for (const raw of lines) {
+      const title = raw.trim().replace(/^第\s*([零〇一二三四五六七八九十百千\d\s]+?)\s*([章节篇部])/u, (_, number, unit) => '第' + number.replace(/\s/g, '') + unit);
+      if (title.length > 100 || /[。！？!?]|[.·…]{2,}\s*\d+$/.test(title) || seen.has(title)) continue;
+      const section = /^(?:第\s*[零〇一二三四五六七八九十百千\d]+\s*[章节篇部]|(?:chapter|part|section|appendix)\s+(?:\d+|[IVXLCDM]+|[A-Z])\b|\d{1,2}(?:\.\d{1,2}){1,2}\s+\S)/i;
+      if (!section.test(title)) continue;
+      seen.add(title);
+      entries.push({ title, page, level: /^(?:第\s*[零〇一二三四五六七八九十百千\d]+\s*节|section\b|\d+\.)/i.test(title) ? 2 : 1 });
+    }
+  }
+  return mergeOutline(entries, pages);
+}
+
 export function currentChapter(entries, page) {
   let found = null;
   for (const entry of entries) { if (entry.page > page) break; found = entry; }

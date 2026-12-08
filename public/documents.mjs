@@ -68,18 +68,28 @@ export function pdfOutlineText(items, page) {
   return [opening, ...headings.filter(heading => !opening.includes(heading))].join('\n').slice(0, 1600);
 }
 
+// PDF producers can split a single word into multiple font runs.
+export function joinedPdfWord(previous, item) {
+  if (!previous || !item || previous.hasEOL || !/[\p{L}\p{M}]$/u.test(previous.str) || !/^[\p{L}\p{M}]/u.test(item.str)) return false;
+  const a = previous.transform, b = item.transform;
+  if (!a || !b || previous.dir === 'rtl' || item.dir === 'rtl' || a[0] <= 0 || b[0] <= 0 || a[1] || b[1]) return false;
+  const em = Math.max(1, Math.min(previous.height, item.height));
+  const gap = b[4] - a[4] - previous.width;
+  return Math.abs(b[5] - a[5]) <= em * .12 && Math.abs(gap) <= em * .12;
+}
+
 export function pdfPageText(items) {
   const lines = [];
   let line = '';
-  let lastY = null;
+  let lastY = null, previous = null;
   for (const item of items) {
     if (!('str' in item)) continue;
     const y = item.transform?.[5];
     if (lastY !== null && Number.isFinite(y) && Math.abs(y - lastY) > 3 && line.trim()) { lines.push(line.trim()); line = ''; }
     const str = item.str;
     const adjacentChinese = /[\u4e00-\u9fff]$/.test(line) && /^[\u4e00-\u9fff]/.test(str);
-    line += (line && !adjacentChinese && !line.endsWith(' ') && !str.startsWith(' ') ? ' ' : '') + str;
-    lastY = y;
+    line += (line && !adjacentChinese && !joinedPdfWord(previous, item) && !line.endsWith(' ') && !str.startsWith(' ') ? ' ' : '') + str;
+    previous = item; lastY = y;
     if (item.hasEOL && line.trim()) { lines.push(line.trim()); line = ''; }
   }
   if (line.trim()) lines.push(line.trim());

@@ -42,9 +42,6 @@
 .app-shell[data-view="reader"] #focus-toggle { display:inline-flex; }
 .outline-panel { display:none; flex-direction:column; width:244px; flex:none; min-height:0; background:var(--canvas); border-right:1px solid var(--line); color:var(--ink); }
 .reader-workspace[data-outline-open="true"] > .outline-panel { display:flex; }
-.app-shell[data-pdf-pane="true"] .outline-panel { display:flex; min-width:0; overflow:hidden; contain:layout paint; border:0; box-shadow:inset -1px 0 var(--line); }
-.app-shell[data-pdf-pane="true"] .outline-panel > * { width:var(--outline-width); min-width:var(--outline-width); }
-.app-shell[data-pdf-pane="true"] .outline-panel > .outline-search { width:calc(var(--outline-width) - 24px); min-width:calc(var(--outline-width) - 24px); }
 .outline-heading { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:15px 12px 10px 18px; }
 .outline-heading h2 { margin:0; font-size:14px; font-weight:600; }
 .outline-heading .icon-button { min-height:32px; }

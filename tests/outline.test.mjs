@@ -5,8 +5,8 @@ import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { PDF_LIMITS, validateImportFile, outlineBatches, validateOutlineInput, validateOutlineResult, currentChapter, outlineTree, filterOutlineTree } from '../public/outline.mjs';
-import { pdfBookmarks, pdfOutlineText } from '../public/documents.mjs';
+import { PDF_LIMITS, validateImportFile, outlineBatches, validateOutlineInput, validateOutlineResult, localPdfChapters, currentChapter, outlineTree, filterOutlineTree } from '../public/outline.mjs';
+import { pdfBookmarks, pdfOutlineText, pdfPageText } from '../public/documents.mjs';
 import { OutlineSidebar } from '../public/outline-ui.mjs';
 import { createServer } from '../server.mjs';
 
@@ -151,4 +151,22 @@ test('outline API uses the saved model, validates page evidence and rejects othe
   assert.match(received.body.messages[0].content, /物理页/);
   const denied = await fetch(base + '/api/outline', { ...request, headers: { ...headers, Origin: 'https://other.example' } });
   assert.equal(denied.status, 403);
+});
+
+test('a PDF without bookmarks uses actual chapter lines and ignores contents entries and running headers', () => {
+  const entries = localPdfChapters([
+    { page: 1, text: 'Contents\nChapter 1 Opening .... 3' },
+    { page: 3, text: 'Chapter 1 Opening\nThe opening paragraph.' },
+    { page: 4, text: 'Chapter 1 Opening\nAnother paragraph.' },
+    { page: 6, text: '第二章 书籍\n第 一 节 示例' }
+  ], 6);
+  assert.deepEqual(entries.map(({ title, page, level }) => [title, page, level]),
+    [['Chapter 1 Opening', 3, 1], ['第二章 书籍', 6, 1], ['第一节 示例', 6, 2]]);
+  assert.deepEqual(localPdfChapters([{ page: 1, text: 'Ordinary text without headings.' }], 1), []);
+});
+
+test('PDF text keeps contiguous font runs together and respects the gap between separate words', () => {
+  const run = (str, x, width, y = 50) => ({ str, width, height: 10, dir: 'ltr', transform: [10, 0, 0, 10, x, y] });
+  assert.equal(pdfPageText([run('micro', 0, 25), run('scope', 25, 24), run('lens', 54, 20)]), 'microscope lens');
+  assert.equal(pdfPageText([run('First', 0, 20), run('Second', 0, 35, 35)]), 'First Second');
 });

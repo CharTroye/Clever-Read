@@ -1,4 +1,4 @@
-import { outlineBatches, outlineSamplesFromBlocks, outlineTextProblem, mergeOutline, currentChapter, outlineTree, filterOutlineTree } from './outline.mjs';
+import { outlineBatches, outlineSamplesFromBlocks, outlineTextProblem, mergeOutline, localPdfChapters, currentChapter, outlineTree, filterOutlineTree } from './outline.mjs';
 
 export class OutlineSidebar {
   constructor({ getDocument, getConnection, request, save, onNavigate, onLayout, readPosition, onModels, onError }) {
@@ -7,7 +7,17 @@ export class OutlineSidebar {
     this.panel = document.querySelector('#outline-panel');
     this.toggle = document.querySelector('#outline-toggle');
     this.wrapper = document.querySelector('#reader-workspace');
-    this.open = matchMedia('(min-width:1100px)').matches;
+    this.desktop = matchMedia('(min-width:901px)');
+    this.open = this.desktop.matches;
+    const mount = () => {
+      if (this.desktop.matches) document.querySelector('.rail-theme').before(this.panel);
+      else this.wrapper.prepend(this.panel);
+    };
+    mount();
+    this.desktop.addEventListener('change', () => {
+      mount();
+      this.setOpen(this.desktop.matches);
+    });
     this.toggle.addEventListener('click', () => this.setOpen(!this.open));
     this.panel.querySelector('[data-outline-close]').addEventListener('click', () => { this.setOpen(false); this.toggle.focus({ preventScroll: true }); });
     this.panel.querySelector('input[type=search]').addEventListener('input', event => { this.query = event.target.value; this.renderEntries(); });
@@ -22,7 +32,7 @@ export class OutlineSidebar {
         document.getElementById(branch.getAttribute('aria-controls'))?.classList.toggle('hidden', !expanded);
       }
       const chapter = event.target.closest('[data-chapter-page]');
-      if (chapter) { this.onNavigate(Number(chapter.dataset.chapterPage)); if (matchMedia('(max-width:1099px)').matches) this.setOpen(false); }
+      if (chapter) { this.onNavigate(Number(chapter.dataset.chapterPage)); if (!this.desktop.matches) this.setOpen(false); }
       if (event.target.closest('[data-outline-generate]')) { if (this.getConnection()) this.generate(this.getDocument()); else this.onModels(); }
       if (event.target.closest('[data-outline-stop]')) this.jobs.get(this.getDocument()?.id)?.controller.abort();
       if (event.target.closest('[data-outline-native]')) this.showNative();
@@ -32,24 +42,29 @@ export class OutlineSidebar {
   setOpen(open) {
     const position = this.readPosition();
     this.open = open;
+    this.panel.classList.toggle('hidden', !open || this.getDocument()?.type !== 'pdf');
     this.toggle.setAttribute('aria-expanded', String(open));
     this.onLayout(position, { outlineOpen: open && this.getDocument()?.type === 'pdf' });
   }
   show() {
     this.collapsed.clear();
     this.query = ''; this.panel.querySelector('input[type=search]').value = '';
-    const pdf = this.getDocument()?.type === 'pdf';
-    if (pdf && !this.entries().length && !this.getDocument().outlineRequested) this.open = false;
+    const doc = this.getDocument();
+    const pdf = doc?.type === 'pdf';
+    this.localEntries = pdf && !doc.outline?.length ? localPdfChapters(doc.outlinePages || outlineSamplesFromBlocks(doc.blocks || []), doc.pages) : [];
+    this.page = 1;
     this.toggle.classList.toggle('hidden', !pdf);
-    this.panel.classList.toggle('hidden', !pdf);
+    this.panel.classList.toggle('hidden', !pdf || !this.open);
     this.wrapper.dataset.outlineOpen = String(this.open && pdf);
     this.toggle.setAttribute('aria-expanded', String(this.open && pdf));
     this.render();
   }
-  entries() { const doc = this.getDocument(); return doc?.outlineState?.entries || doc?.outline || []; }
+  entries() { const doc = this.getDocument(); return doc?.outlineState?.entries?.length ? doc.outlineState.entries : doc?.outline?.length ? doc.outline : this.localEntries || []; }
   renderEntries() {
     const nav = this.panel.querySelector('nav');
-    const tree = filterOutlineTree(outlineTree(this.entries()), this.query);
+    const entries = this.entries();
+    if (!entries.length) { this.renderPageLinks(); return; }
+    const tree = filterOutlineTree(outlineTree(entries), this.query);
     const build = entry => {
       const button = document.createElement('button'); button.type = 'button';
       button.className = 'chapter-link'; button.dataset.chapterPage = entry.page; button.dataset.chapterId = entry.id;
@@ -76,14 +91,14 @@ export class OutlineSidebar {
       return li;
     };
     const list = document.createElement('ul'); list.className = 'chapter-tree'; list.append(...tree.map(node => buildNode(node)));
-    if (!tree.length) { const empty = document.createElement('p'); empty.className = 'outline-empty'; empty.textContent = this.query ? '没有匹配的章节' : '目录生成后会显示在这里。也可以使用下方页码直接跳转。'; nav.replaceChildren(empty); }
+    if (!tree.length) { const empty = document.createElement('p'); empty.className = 'outline-empty'; empty.textContent = '没有匹配的章节'; nav.replaceChildren(empty); }
     else nav.replaceChildren(list);
     this.updatePage(this.page);
   }
   render() {
     const doc = this.getDocument(); if (doc?.type !== 'pdf') return;
     const state = doc.outlineState || {}, busy = this.jobs.has(doc.id);
-    this.panel.querySelector('#outline-status').textContent = busy ? state.message || '正在生成目录…' : state.message || (this.entries().length ? (state.source === 'llm' ? 'AI 目录 · 已保存在本机' : 'PDF 原有目录 · 已保存在本机') : '尚未生成 AI 目录');
+    this.panel.querySelector('#outline-status').textContent = busy ? state.message || '正在生成目录…' : state.message || (this.entries().length ? (state.source === 'llm' ? 'AI 目录 · 已保存在本机' : doc.outline?.length ? 'PDF 原有目录 · 已保存在本机' : '按原文章节标题定位') : '尚未生成 AI 目录');
     const generate = this.panel.querySelector('[data-outline-generate]');
     generate.disabled = busy;
     generate.textContent = this.getConnection() ? (state.source === 'llm' || state.aiEntries?.length) ? '重新生成' : '生成 AI 目录' : '连接模型生成';
@@ -92,11 +107,43 @@ export class OutlineSidebar {
     alternate.classList.toggle('hidden', !(doc.outline?.length && (state.source === 'llm' || state.aiEntries?.length)));
     alternate.disabled = busy;
     alternate.textContent = state.source === 'llm' ? '使用原有目录' : '使用 AI 目录';
-    this.panel.querySelector('#outline-search').classList.toggle('hidden', !this.entries().length);
+    const hasChapters = this.entries().length > 0;
+    this.panel.querySelector('.outline-heading h2').textContent = hasChapters ? '本文目录' : '页码导航';
+    this.panel.querySelector('nav').setAttribute('aria-label', hasChapters ? '跳转章节' : '跳转 PDF 页码');
+    this.panel.querySelector('#outline-search').classList.toggle('hidden', !hasChapters);
     this.renderEntries();
   }
+  renderPageLinks() {
+    const nav = this.panel.querySelector('nav');
+    const total = this.getDocument()?.pages || 0;
+    const first = Math.floor((this.page - 1) / 12) * 12 + 1;
+    const last = Math.min(first + 11, total);
+    const links = document.createDocumentFragment();
+    const append = (page, label) => {
+      const button = document.createElement('button');
+      button.type = 'button'; button.className = 'chapter-link'; button.dataset.chapterPage = page;
+      button.textContent = label;
+      if (page === this.page) button.setAttribute('aria-current', 'location');
+      links.append(button);
+    };
+    if (first > 1) append(first - 1, '上一组页码');
+    for (let page = first; page <= last; page++) append(page, '第 ' + page + ' 页');
+    if (last < total) append(last + 1, '下一组页码');
+    nav.replaceChildren(links);
+  }
   updatePage(page) {
+    const previous = this.page;
     this.page = page;
+    if (!this.entries().length) {
+      if (this.getDocument()?.type === 'pdf' && previous !== page) {
+        if (Math.floor((previous - 1) / 12) !== Math.floor((page - 1) / 12)) this.renderPageLinks();
+        else {
+          this.panel.querySelector('[aria-current]')?.removeAttribute('aria-current');
+          this.panel.querySelector('[data-chapter-page="' + page + '"]')?.setAttribute('aria-current', 'location');
+        }
+      }
+      return;
+    }
     const id = currentChapter(this.entries(), page);
     this.panel.querySelectorAll('[data-chapter-id]').forEach(button => {
       if (button.dataset.chapterId === id) button.setAttribute('aria-current', 'location'); else button.removeAttribute('aria-current');

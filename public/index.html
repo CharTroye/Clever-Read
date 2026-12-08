@@ -124,7 +124,7 @@
           <div class="reading-type-controls"><label class="preference-row">正文字号<select id="reading-font" aria-label="正文字号"></select></label>
           <label class="preference-row">正文行距<select id="reading-leading" aria-label="正文行距"><option value="1.6">紧凑 · 1.6</option><option value="1.85">舒适 · 1.85</option><option value="2">宽松 · 2.0</option></select></label></div>
           <p class="helper">字号与行距适用于流式正文；PDF 原版和幻灯片使用缩放。</p>
-          <label class="settings-toggle-row"><span><strong>点击词语即解释</strong><small>在原文旁查看简短释义。</small></span><input id="click-assist" type="checkbox" role="switch" checked></label>
+          <label class="settings-toggle-row"><span><strong>点击词语即解释</strong><small>在原文旁查看释义。PDF 也支持拖选一段文字后直接解读。</small></span><input id="click-assist" type="checkbox" role="switch" checked></label>
           <label class="settings-toggle-row"><span><strong>继续上次阅读</strong><small>启动后直接回到上次打开的文档。</small></span><input id="resume-on-launch" type="checkbox" role="switch"></label>
           <label class="settings-toggle-row"><span><strong>界面动效</strong><small>文档展开、卡组切换与操作反馈。遵循系统的减少动态效果设置。</small></span><input id="reading-motion" type="checkbox" role="switch" checked></label>
         </section>
@@ -146,7 +146,7 @@
     </form>
   </dialog>
   <dialog id="category-dialog" class="modal category-modal" aria-labelledby="category-title"><div class="modal-header"><h2 id="category-title">新建分类</h2><button class="icon-button" data-close="category-dialog" aria-label="关闭分类窗口"><span data-icon="close"></span></button></div><form id="category-form"><label for="category-name">分类名称</label><input id="category-name" required maxlength="40" placeholder="例如：机器学习、电机学" autocomplete="off"><p id="category-error" class="form-error hidden" role="alert"></p><div class="modal-actions"><button class="button secondary" type="button" data-close="category-dialog">取消</button><button class="button primary" type="submit">创建分类</button></div></form></dialog>
-  <section id="term-peek" class="term-peek hidden" aria-label="术语解释" aria-live="polite"></section>
+  <section id="term-peek" class="term-peek hidden" aria-label="选区解释" aria-live="polite"></section>
   <script src="/vendor/jszip/jszip.min.js"></script>
   <script type="module" src="/app.js"></script>
 </body>

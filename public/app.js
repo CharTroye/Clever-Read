@@ -1,6 +1,6 @@
 import { normalizeText, selectionAt, retrieveContext, searchTextBlocks, recordTitle, exportMarkdown, splitParagraphs, normalizeEndpoint, normalizeModelName } from './core.mjs';
 import { sampleDocument, glossary, findTerm, localExplanation } from './sample.mjs';
-import { loadPdf, pdfLibrary, importPdf, importDocx } from './documents.mjs';
+import { loadPdf, pdfLibrary, joinedPdfWord, importPdf, importDocx } from './documents.mjs';
 import { SlideReader } from './slides.mjs';
 import { initWorkspaceLayout } from './layout.mjs';
 import { readPresentationStream } from './presentation-stream.mjs';
@@ -169,6 +169,7 @@ let streamPaint = 0;
 let readingTools;
 let outlineSidebar;
 let visiblePdfPage = 1;
+let reflowJump = null;
 let history = [];
 let apiKey = '';
 let profiles = [];
@@ -673,6 +674,7 @@ function observePdfPages(loaded = livePdf, generation = renderingGeneration) {
 }
 
 const pdfRenderSizes = new WeakMap();
+const joinedPdfSpans = new WeakSet();
 let pdfPaneMotion = null;
 async function renderPdfPage(element, pdf = livePdf, generation = renderingGeneration, redraw = false) {
   if (!pdf || (element.dataset.rendered && !redraw) || element.dataset.rendering) return;
@@ -707,7 +709,13 @@ async function renderPdfPage(element, pdf = livePdf, generation = renderingGener
     await page.render({ canvasContext: canvas.getContext('2d'), viewport, transform: ratio === 1 ? null : [ratio, 0, 0, ratio, 0, 0] }).promise;
     if (generation !== renderingGeneration) return;
     const library = await pdfLibrary();
-    await new library.TextLayer({ textContentSource: await page.getTextContent(), container: layer, viewport }).render();
+    const textContent = await page.getTextContent();
+    const textLayer = new library.TextLayer({ textContentSource: textContent, container: layer, viewport });
+    await textLayer.render();
+    const runs = textContent.items.filter(item => typeof item.str === 'string');
+    for (let i = 1; i < textLayer.textDivs.length; i++) {
+      if (joinedPdfWord(runs[i - 1], runs[i])) joinedPdfSpans.add(textLayer.textDivs[i]);
+    }
     if (generation !== renderingGeneration) return;
     canvas.style.visibility = layer.style.visibility = '';
     element.replaceChildren(canvas, layer, number);
@@ -827,6 +835,7 @@ async function openDocument(id, restorePosition = true, source = null) {
   searchRecord = null;
   $('#margin-query').value = '';
   $('#margin-search-status').textContent = '';
+  reflowJump = null;
   const generation = ++openGeneration;
   const previousDocument = active?.id;
   rememberReader();
@@ -1095,7 +1104,7 @@ function renderTermPeek() {
   const unknown = result?.mode === 'local' && result.localKind === 'context';
   const label = pending ? '生成中…' : error ? '未完成' : result?.cached ? '本机缓存' : result?.mode === 'model' ? '语境释义' : unknown ? '未收录' : '内置词典';
   const copy = result?.brief || result?.summary;
-  peek.innerHTML = `<div class="term-peek-heading"><strong>${escape(selected.text)}</strong><span class="term-peek-label">${label}</span>${result?.cached ? `<button class="icon-button" data-action="retry-peek" aria-label="重新生成短释义" title="重新生成短释义">${icon('refresh')}</button>` : ''}<button class="icon-button" data-action="close-peek" aria-label="关闭术语解释">${icon('close')}</button></div><div class="term-peek-copy">${escape(error || (copy ? briefExplanation(copy) : pending ? '正在结合语境解读…' : ''))}</div><div class="term-peek-actions">${error ? '<button data-action="retry-peek">重试</button><button data-action="models">模型连接</button>' : unknown ? '<button data-action="models">连接模型解释' + icon('arrow-right') + '</button><button data-action="peek-detail">查看原文</button>' : '<button data-action="peek-detail">继续解读' + icon('arrow-right') + '</button><button data-action="ask-focus">' + (modelReady() ? '追问' : '检索原文') + '</button>'}</div>`;
+  peek.innerHTML = `<div class="term-peek-heading"><strong>${escape(briefExplanation(selected.text, 90))}</strong><span class="term-peek-label">${label}</span>${result?.cached ? `<button class="icon-button" data-action="retry-peek" aria-label="重新生成短释义" title="重新生成短释义">${icon('refresh')}</button>` : ''}<button class="icon-button" data-action="close-peek" aria-label="关闭选区解释">${icon('close')}</button></div><div class="term-peek-copy">${escape(error || (copy ? briefExplanation(copy) : pending ? '正在结合语境解读…' : ''))}</div><div class="term-peek-actions">${error ? '<button data-action="retry-peek">重试</button><button data-action="models">模型连接</button>' : unknown ? '<button data-action="models">连接模型解释' + icon('arrow-right') + '</button><button data-action="peek-detail">查看原文</button>' : '<button data-action="peek-detail">继续解读' + icon('arrow-right') + '</button><button data-action="ask-focus">' + (modelReady() ? '追问' : '检索原文') + '</button>'}${active.type === 'pdf' ? '<button data-action="peek-tools">选区工具</button>' : ''}</div>`;
   peek.setAttribute('aria-busy', String(pending));
   peek.classList.remove('hidden'); positionTermPeek();
   if (entering) move(peek, [{ opacity: 0, transform: 'translateY(4px) scale(.97)' }, { opacity: 1, transform: 'none' }], 200);
@@ -1197,15 +1206,36 @@ function caretAt(x, y) {
   const range = document.createRange(); range.setStart(position.offsetNode, position.offset); range.collapse(true); return range;
 }
 
-$('#document-content').addEventListener('pointerup', event => {
-  if (event.button !== 0) return;
+function showNativeSelection(event) {
   const native = window.getSelection();
-  if (!native?.toString().trim() || !$('#document-content').contains(native.anchorNode) || !$('#document-content').contains(native.focusNode)) return;
+  const content = $('#document-content');
+  if (!native?.rangeCount || !native.toString().trim() || !content.contains(native.anchorNode) || !content.contains(native.focusNode)) return;
   const range = native.getRangeAt(0);
-  const start = blockForNode(range.startContainer);
-  const end = blockForNode(range.endContainer);
-  if (!start) return;
-  if (setSelection({ text: native.toString(), blockId: start.block.id, endBlockId: end?.block.id, page: start.block.page }, range)) showSelectionTools(range);
+  const start = blockForNode(range.startContainer), end = blockForNode(range.endContainer);
+  if (!start?.block) return;
+  const inline = active.type === 'pdf' && settings.clickAssist;
+  if (!setSelection({ text: native.toString(), blockId: start.block.id, endBlockId: end?.block?.id, page: start.block.page }, range, inline)) return;
+  if (inline) showInlineExplanation(range, event);
+  else showSelectionTools(range);
+}
+
+function showInlineExplanation(range, event) {
+  $('#selection-tools').classList.add('hidden');
+  const anchor = range.cloneRange();
+  termPeekRange = { getBoundingClientRect: () => {
+    const lines = Array.from(anchor.getClientRects()).filter(rect => rect.width && rect.height);
+    const hit = lines.find(rect => event.clientX >= rect.left && event.clientX <= rect.right && event.clientY >= rect.top && event.clientY <= rect.bottom);
+    const viewport = $('#reading-scroll').getBoundingClientRect();
+    return hit || lines.find(rect => rect.bottom > viewport.top && rect.top < viewport.bottom) || anchor.getBoundingClientRect();
+  } };
+  void askTermPeek();
+}
+
+$('#document-content').addEventListener('pointerup', event => {
+  if (event.button === 0) showNativeSelection(event);
+});
+document.addEventListener('keyup', event => {
+  if (event.key === 'Shift' && view === 'reader' && active?.type === 'pdf') showNativeSelection(event);
 });
 
 $('#document-content').addEventListener('keydown', event => {
@@ -1219,6 +1249,28 @@ $('#document-content').addEventListener('keydown', event => {
   ask('explain', '', 'peek');
   $('#term-peek [data-action="close-peek"]')?.focus({ preventScroll: true });
 });
+
+function pdfWordAcrossRuns(element, offset) {
+  let first = element;
+  while (joinedPdfSpans.has(first) && first.previousElementSibling?.tagName === 'SPAN') first = first.previousElementSibling;
+  if (first === element && !joinedPdfSpans.has(element.nextElementSibling)) return null;
+  let text = '', point = offset;
+  const runs = [];
+  for (let span = first; span; span = span.nextElementSibling) {
+    if (span !== first && !joinedPdfSpans.has(span)) break;
+    if (span === element) point += text.length;
+    runs.push({ span, start: text.length });
+    text += span.textContent;
+  }
+  const word = selectionAt(text, point, 'word');
+  if (!word) return null;
+  const start = runs.findLast(run => run.start <= word.start);
+  const end = runs.findLast(run => run.start < word.end);
+  const range = document.createRange();
+  range.setStart(start.span.firstChild, word.start - start.start);
+  range.setEnd(end.span.firstChild, word.end - end.start);
+  return { text: word.text, range };
+}
 
 $('#document-content').addEventListener('click', async event => {
   if (!settings.clickAssist || event.detail > 1 || window.getSelection()?.toString().trim()) return;
@@ -1248,17 +1300,11 @@ $('#document-content').addEventListener('click', async event => {
     }
   }
   if (!part?.text) return;
-  const range = rangeForOffsets(element, part.start, part.end);
-  if (!setSelection({ text: part.text, blockId: found.block.id, page: found.block.page }, range, selectMode === 'word')) return;
-  if (selectMode === 'word' && range) {
-    const peekRange = range.cloneRange(), x = event.clientX, y = event.clientY;
-    termPeekRange = { getBoundingClientRect: () => {
-      const rect = peekRange.getBoundingClientRect();
-      const clicked = Array.from(peekRange.getClientRects()).find(part => x >= part.left && x <= part.right && y >= part.top && y <= part.bottom);
-      return clicked ? { top: rect.top, bottom: rect.bottom, left: clicked.left, right: clicked.right, width: clicked.width, height: rect.height } : rect;
-    } };
-    await ask('explain', '', 'peek');
-  }
+  const joined = selectMode === 'word' && element.closest('.textLayer') ? pdfWordAcrossRuns(element, offset) : null;
+  const range = joined?.range || rangeForOffsets(element, part.start, part.end);
+  const inline = selectMode === 'word' || active.type === 'pdf';
+  if (!setSelection({ text: joined?.text || part.text, blockId: found.block.id, page: found.block.page }, range, inline)) return;
+  if (inline && range) showInlineExplanation(range, event);
   else showSelectionTools(range);
 });
 
@@ -1865,7 +1911,8 @@ function updateProgress() {
     const top = el.getBoundingClientRect().top + 48;
     let lo = 0, hi = pages.length - 1;
     while (lo < hi) { const mid = Math.ceil((lo + hi) / 2); if (pages[mid].getBoundingClientRect().top <= top) lo = mid; else hi = mid - 1; }
-    visiblePdfPage = Number(pages[lo]?.dataset.page) || 1;
+    if (reflowJump && (pdfMode !== 'reflow' || Math.abs(el.scrollTop - reflowJump.top) > 1)) reflowJump = null;
+    visiblePdfPage = reflowJump?.page || Number(pages[lo]?.dataset.page) || 1;
     if (pdfMode === 'original' && currentPdfLayout().mode === 'double') {
       const rowPage = visiblePdfPage, bounds = el.getBoundingClientRect();
       const visible = spreadPages(rowPage, active.pages).filter(page => {
@@ -1890,6 +1937,7 @@ async function jumpToPdfPage(page) {
   if (!target) return;
   const scroll = $('#reading-scroll');
   scroll.scrollTo({ top: scroll.scrollTop + target.getBoundingClientRect().top - scroll.getBoundingClientRect().top - 12, behavior: 'auto' });
+  reflowJump = pdfMode === 'reflow' ? { page, top: scroll.scrollTop } : null;
   visiblePdfPage = page; $('#pdf-page-number').value = page;
   if (pdfMode === 'original') revealPdfPageHorizontally(target);
   updateProgress();
@@ -2049,6 +2097,10 @@ document.addEventListener('click', async event => {
     else if (action === 'collapse-assistant') workspaceLayout?.hideAssistant();
     else if (action === 'finish-assistant-transition') workspaceLayout?.finishPromotion();
     else if (action === 'focus-assistant-question') workspaceLayout?.finishPromotion(true);
+    else if (action === 'peek-tools' && termPeek?.range) {
+      const { selected, range } = termPeek;
+      if (setSelection(selected, range)) showSelectionTools(range);
+    }
     else if (action === 'peek-detail') await promoteTermPeek();
     else if (action === 'retry-peek') await askTermPeek(true);
     else if (action === 'regenerate-answer' && displayedRecord) {
@@ -2177,7 +2229,6 @@ async function init() {
     readPosition: readingPositionSnapshot,
     onModels: () => showSettings('models'), onError: message => toast(String(message)),
     onLayout: (position, { outlineOpen }) => {
-      if (workspaceLayout?.setOutlineOpen(outlineOpen, position)) return;
       $('#reader-workspace').dataset.outlineOpen = String(outlineOpen);
       workspaceLayout?.refresh();
       if (view === 'reader' && active?.type === 'pdf' && pdfMode === 'original' && livePdf) void refreshPdfSurface(position).catch(error => toast(error.message));

@@ -40,18 +40,16 @@ export function initWorkspaceLayout(prefix, { beforeChange = () => null, duringC
   const workspace = document.querySelector('#reader-workspace'), outline = document.querySelector('#outline-panel');
   let focused = true, width = Math.max(320, Math.min(520, Number(saved.width) || 360)), drag = null, promotion = null, questionFocus = false, lastWidth = 0;
   let paneFrame = 0, paneValue = 0, paneVelocity = 0, paneTarget = 0, paneTime = 0, panePosition = null;
-  let outlineValue = 0, outlineVelocity = 0, outlineTarget = 0, outlineWidth = 244, workspaceWidth = workspace.clientWidth;
+  let workspaceWidth = workspace.clientWidth;
   let paneGeometry = null;
   const fixedMargin = () => !compact.matches && shell.dataset.view === 'reader' && reader.dataset.compare !== 'true' && !!reader.querySelector('#document-content.document-content');
   const livePdf = () => shell.dataset.view === 'reader' && !!reader.querySelector('.pdf-pages') && reader.dataset.compare !== 'true' && !compact.matches;
-  function stopPane() { cancelAnimationFrame(paneFrame); paneFrame = 0; paneVelocity = outlineVelocity = 0; paneTime = 0; delete shell.dataset.paneMoving; }
+  function stopPane() { cancelAnimationFrame(paneFrame); paneFrame = 0; paneVelocity = 0; paneTime = 0; delete shell.dataset.paneMoving; }
   function preparePane(position) {
     if (paneFrame) return;
     workspaceWidth = workspace.clientWidth;
-    outlineWidth = shell.dataset.immersive === 'true' ? Math.max(120, Math.min(244, innerWidth * .16)) : 244;
-    outlineValue = outlineTarget = workspace.dataset.outlineOpen === 'true' ? outlineWidth : 0;
     paneValue = paneTarget = focused ? 0 : Number(separator.getAttribute('aria-valuenow'));
-    paneVelocity = outlineVelocity = paneTime = 0; panePosition = position;
+    paneVelocity = paneTime = 0; panePosition = position;
   }
   function runPane(animate = true) {
     if (animate && motionAllowed()) {
@@ -60,13 +58,13 @@ export function initWorkspaceLayout(prefix, { beforeChange = () => null, duringC
       update(); duringChange(panePosition, paneGeometry);
     } else {
       const position = panePosition;
-      outlineValue = outlineTarget; paneValue = paneTarget;
+      paneValue = paneTarget;
       stopPane(); update(); duringChange(position, paneGeometry); afterChange(position, { live: true });
     }
   }
   const persist = () => { try { localStorage.setItem(prefix + '-reader-layout', JSON.stringify({ width })); } catch {} };
   function setWidth(next) {
-    const live = !!paneFrame || livePdf(), readerWidth = live ? workspaceWidth - Math.max(0, Math.min(outlineWidth, outlineValue)) : reader.clientWidth;
+    const live = !!paneFrame || livePdf(), readerWidth = live ? workspaceWidth : reader.clientWidth;
     const twoPages = reader.querySelector('.pdf-pages[data-page-layout="double"]');
     const minimum = readerWidth < 840 ? twoPages ? Math.max(150, readerWidth * .3) : 280 : 320;
     const maximum = Math.max(minimum, Math.min(520, readerWidth - 480));
@@ -88,15 +86,7 @@ export function initWorkspaceLayout(prefix, { beforeChange = () => null, duringC
   }
   function update(geometryOnly = false) {
     const live = !!paneFrame || livePdf();
-    if (live) {
-      if (!paneFrame) preparePane(null);
-      outline.style.width = Math.max(0, Math.min(outlineWidth, outlineValue)) + 'px';
-      workspace.style.setProperty('--outline-width', outlineWidth + 'px');
-      outline.style.visibility = outlineValue > 0 || paneFrame ? 'visible' : 'hidden';
-    } else {
-      if (paneFrame) stopPane();
-      outline.style.width = ''; outline.style.visibility = '';
-    }
+    if (live && !paneFrame) preparePane(null);
     if (!geometryOnly) {
       shell.dataset.focus = String(focused);
       assistant.inert = focused && !promotion; assistant.setAttribute('aria-hidden', String(focused && !promotion));
@@ -119,7 +109,7 @@ export function initWorkspaceLayout(prefix, { beforeChange = () => null, duringC
     if (geometryOnly) return;
     const widen = document.querySelector('[data-action="widen-assistant"]');
     const wide = width >= 420;
-    widen.disabled = (live ? workspaceWidth - outlineValue : reader.clientWidth) < 840;
+    widen.disabled = (live ? workspaceWidth : reader.clientWidth) < 840;
     widen.setAttribute('aria-pressed', String(wide));
     widen.setAttribute('aria-label', wide ? '恢复解读栏宽度' : '加宽解读栏');
     widen.title = widen.disabled ? '扩大窗口后可加宽解读栏' : wide ? '恢复解读栏宽度' : '加宽解读栏';
@@ -127,13 +117,11 @@ export function initWorkspaceLayout(prefix, { beforeChange = () => null, duringC
   function paneTick(time) {
     if (!livePdf()) { stopPane(); update(); return; }
     const dt = Math.min(.05, Math.max(.001, (time - (paneTime || time - 16)) / 1000)); paneTime = time;
-    const left = advanceSpring(outlineValue, outlineVelocity, outlineTarget, dt, .24);
-    outlineValue = left.value; outlineVelocity = left.velocity;
     paneTarget = focused ? 0 : setWidth(width);
     const next = advanceSpring(paneValue, paneVelocity, paneTarget, dt, .24);
     paneValue = next.value; paneVelocity = next.velocity;
-    if (!motionAllowed() || (Math.abs(paneValue - paneTarget) < .1 && Math.abs(paneVelocity) < 1 && Math.abs(outlineValue - outlineTarget) < .1 && Math.abs(outlineVelocity) < 1)) {
-      paneValue = paneTarget; outlineValue = outlineTarget; const position = panePosition; stopPane(); update(); duringChange(position, paneGeometry);
+    if (!motionAllowed() || (Math.abs(paneValue - paneTarget) < .1 && Math.abs(paneVelocity) < 1)) {
+      paneValue = paneTarget; const position = panePosition; stopPane(); update(); duringChange(position, paneGeometry);
       afterChange(position, { live: true }); return;
     }
     update(true); duringChange(panePosition, paneGeometry);
@@ -209,13 +197,6 @@ export function initWorkspaceLayout(prefix, { beforeChange = () => null, duringC
     if (!promotion) { update(); complete(); }
   }
   return { revealAssistant(trigger) { if (trigger && !assistant.contains(trigger)) returnTarget = trigger; if (!promotion) change(false); }, hideAssistant() { change(true); }, promoteAssistant, cancelPromotion,
-    setOutlineOpen(open, position) {
-      if (!livePdf()) return false;
-      preparePane(position);
-      workspace.dataset.outlineOpen = String(open);
-      outlineTarget = open ? outlineWidth : 0;
-      runPane(); return true;
-    },
     finishPromotion(focus = false) { questionFocus ||= focus; if (promotion) promotion.finish(); else if (focus) { change(false); document.querySelector('#question').focus({ preventScroll: true }); } },
     widen() { cancelPromotion(); const position = beforeChange(); width = width >= 420 ? 360 : 440; update(); persist(); afterChange(position); },
     getState() { return { focused, width }; }, setState(state) { stopPane(); cancelPromotion(); focused = !!state.focused; update(); }, refresh: update };
