@@ -1,4 +1,4 @@
-import { normalizeText, selectionAt, retrieveContext, exportMarkdown, splitParagraphs, normalizeEndpoint, normalizeModelName } from './core.mjs';
+import { normalizeText, selectionAt, retrieveContext, searchTextBlocks, recordTitle, exportMarkdown, splitParagraphs, normalizeEndpoint, normalizeModelName } from './core.mjs';
 import { sampleDocument, glossary, findTerm, localExplanation } from './sample.mjs';
 import { loadPdf, pdfLibrary, importPdf, importDocx } from './documents.mjs';
 import { SlideReader } from './slides.mjs';
@@ -98,25 +98,34 @@ const scrollBehavior = () => motionAllowed() ? 'smooth' : 'auto';
 function updateComposer() {
   const button = $('#question-form button');
   const hasTarget = !!selection || !!readingTools?.quotes.length;
-  button.disabled = !requestPending && (!hasTarget || !$('#question').value.trim());
+  const connected = modelReady();
+  const submitLabel = connected ? '发送问题' : '检索原文';
+  $('#composer-mode-label').textContent = connected ? '模型问答' : '本地原文检索';
+  $('.composer-mode button').textContent = connected ? '模型设置' : '连接模型';
+  $('#submit-hint').textContent = connected ? 'Enter 发送' : 'Enter 检索';
+  $('#question-form label').textContent = connected ? '针对选区提问' : '检索本篇原文';
+  button.disabled = !requestPending && ((connected && !hasTarget) || !$('#question').value.trim());
   button.dataset.pending = String(requestPending);
-  button.title = requestPending ? '停止生成，保留问题' : !selection ? '先选择原文，再发送问题' : '发送问题（Enter）';
-  button.setAttribute('aria-label', requestPending ? '停止生成' : '发送问题');
-  button.innerHTML = requestPending ? '<span class="stop-mark" aria-hidden="true"></span>' : icon('send');
+  button.title = requestPending ? '停止生成，保留问题' : connected && !hasTarget ? '先选择原文，再发送问题' : submitLabel + '（Enter）';
+  button.setAttribute('aria-label', requestPending ? '停止生成' : submitLabel);
+  button.innerHTML = requestPending ? '<span class="stop-mark" aria-hidden="true"></span>' : icon(connected ? 'send' : 'search');
+  $('#depth').hidden = !connected;
   $('#depth').disabled = requestPending;
-  $('#question-target').textContent = readingTools?.quotes.length ? `结合 ${readingTools.quotes.length} 段引用提问` : selection ? '追问：' + selection.text : currentRecord && !documents.some(d => d.id === currentRecord.docId) ? '原文已移除，仍可查看解读' : '先选择原文';
+  $('#question-target').textContent = readingTools?.quotes.length ? `结合 ${readingTools.quotes.length} 段引用提问` : selection ? (connected ? '追问：' : '选区：') + selection.text : currentRecord && !documents.some(d => d.id === currentRecord.docId) ? '原文已移除，仍可查看解读' : '先选择原文';
   $('#question-target').title = selection?.text || '';
   $('[data-action="locate-selection"]').disabled = !selection;
   $('#question-anchor').dataset.selected = String(!!selection);
-  $('#question').placeholder = selection ? '针对选区继续提问…' : '选中原文后，在这里提问…';
+  $('#question-anchor').hidden = !connected && !hasTarget;
+  $('#question').placeholder = !connected ? '输入关键词，检索本文…' : selection ? '针对选区继续提问…' : '选中原文后，在这里提问…';
   $('.assistant-clear').disabled = !selection && !currentRecord && !requestPending;
-  const available = !!currentRecord && !requestPending && panel === 'explain';
+  const available = !requestPending && (panel === 'explain' ? !!currentRecord : panel === 'search' && !!searchRecord);
   $('[data-action="copy-answer"]').disabled = !available;
+  const displayedRecord = panel === 'search' ? searchRecord : currentRecord;
   const star = $('[data-action="star-current"]');
-  star.disabled = !available; star.setAttribute('aria-pressed', String(available && !!currentRecord.starred));
-  star.setAttribute('aria-label', available && currentRecord.starred ? '移出术语本' : '加入术语本');
+  star.disabled = !available; star.setAttribute('aria-pressed', String(available && !!displayedRecord.starred));
+  star.setAttribute('aria-label', available && displayedRecord.starred ? '移出术语本' : '加入术语本');
   star.title = star.getAttribute('aria-label');
-  $('[data-action="regenerate-answer"]').disabled = !available || !selection;
+  $('[data-action="regenerate-answer"]').disabled = !available || (!selection && panel !== 'search');
   sizeQuestion();
 }
 
@@ -175,6 +184,8 @@ let slideZoom = 1;
 let importing = false;
 let importController = null;
 let toastTimer;
+let searchRecord = null;
+let expandNoteForm = false;
 let previewExpanded = false;
 let workspaceLayout;
 let readerDocumentId = null;
@@ -296,6 +307,7 @@ function persistPreferences() {
 }
 
 function applyTheme(theme = settings.theme, style = settings.style, motion = settings.motion) {
+  $('.rail-theme').setAttribute('aria-pressed', String(theme === 'graphite'));
   document.documentElement.dataset.theme = theme;
   document.documentElement.dataset.style = style;
   document.documentElement.dataset.motion = motion ? 'on' : 'off';
@@ -313,14 +325,17 @@ function renderFeatured(filtered, direction = 0) {
   const last = documents.filter(doc => doc.lastOpenedAt).sort((a, b) => b.lastOpenedAt - a.lastOpenedAt)[0];
   const featured = filtered.find(doc => doc.id === featuredDocumentId) || filtered.find(doc => doc.id === last?.id) || filtered[0];
   $('#resume-reading').classList.toggle('hidden', !featured);
+  $('.deck-navigation').classList.toggle('hidden', filtered.length < 2);
   if (!featured) return;
   featuredDocumentId = featured.id;
   $('#resume-document').dataset.document = featured.id;
   $('.resume-cover-button').dataset.document = featured.id;
   $('.resume-cover-button').setAttribute('aria-label', '阅读 ' + featured.title);
   $('#resume-title').textContent = featured.title;
-  $('.resume-label').textContent = featured.lastOpenedAt ? '继续阅读 / CONTINUE READING' : '从这里开始 / START READING';
-  $('#resume-position').textContent = readingPosition(featured) + (featured.readingState?.selected?.text ? ' · ' + featured.readingState.selected.text.slice(0, 60) : '');
+  $('.resume-label').textContent = documentMeta(featured);
+  const anchor = featured.blocks?.find(b => b.id === featured.readingState?.position?.blockId);
+  $('#resume-position').textContent = (featured.lastOpenedAt ? '上次读到 · ' : '') + [anchor?.section, readingPosition(featured)].filter(Boolean).join(' · ');
+  $('.resume-action').firstChild.textContent = featured.lastOpenedAt ? '继续阅读' : '进入阅读';
   $('#resume-meta').textContent = documentMeta(featured) + (featured.category ? ' / ' + featured.category : ' / 本机文档');
   $('#resume-thumbnail').innerHTML = coverHtml(featured);
   const progress = Math.round(Math.min(1, Math.max(0, featured.readingState?.progress || 0)) * 100);
@@ -359,6 +374,14 @@ function renderLibrary() {
   $('#library-empty').textContent = libraryState.query ? '没有找到匹配的文档。' : libraryState.filter === 'recent' ? '打开文档后，会在这里保留阅读位置。' : '这个分类还没有文档，可以在文档列表中调整分类。';
   $('#document-list').innerHTML = filtered.map(doc => `<div class="library-document-row"><button class="library-document-open" data-document="${escape(doc.id)}"><span class="document-glyph" aria-hidden="true" data-format="${escape(doc.type)}">${icon(['ppt', 'pptx'].includes(doc.type) ? 'slides' : doc.type === 'pdf' ? 'pdf' : 'file')}</span><span class="library-document-copy"><span class="library-document-title">${escape(doc.title)}</span><span class="library-document-meta">${escape(documentMeta(doc) + (doc.category ? ' · ' + doc.category : ''))}</span></span></button><span class="library-document-position">${escape(readingPosition(doc))}</span><div class="document-row-actions"><button class="icon-button document-more" popovertarget="doc-menu-${escape(doc.id)}" aria-label="${escape(doc.title)} 的更多操作">${icon('more')}</button><div id="doc-menu-${escape(doc.id)}" class="document-menu" popover="auto"><button data-document="${escape(doc.id)}">${icon('open-book')}打开阅读</button><label class="menu-category">分类<select class="document-category" data-category-document="${escape(doc.id)}" aria-label="${escape(doc.title)} 的分类"><option value="">未分类</option>${names.map(name => `<option value="${escape(name)}" ${name === doc.category ? 'selected' : ''}>${escape(name)}</option>`).join('')}</select></label>${doc.type !== 'sample' ? `<button class="menu-danger" data-delete-document="${escape(doc.id)}">${icon('trash')}移除文档</button>` : ''}</div></div></div>`).join('');
   $$('.document-glyph').forEach((element, index) => { element.innerHTML = coverHtml(filtered[index]); });
+  const single = filtered.length === 1 && documents.length === 1 && !libraryState.query && libraryState.filter === 'all';
+  $('#library-view').classList.toggle('single-document', single);
+  $('#featured-actions').replaceChildren();
+  if (single) $('#featured-actions').append($('#document-list .document-row-actions'));
+  $('#document-list').classList.toggle('hidden', single);
+  const recent = $('#recent-reading');
+  recent.hidden = !single || !records.length;
+  if (!recent.hidden) recent.querySelector('div').innerHTML = records.slice(0, 3).map(recordRow).join('');
   renderFeatured(filtered);
   updateLibraryNavigation(previousCategory);
   if (focusedCategory && document.body.dataset.input === 'keyboard') $$('[data-library-filter]').find(button => button.dataset.libraryFilter === focusedCategory)?.focus({ preventScroll: true });
@@ -434,11 +457,36 @@ function annotateTerms(text) {
   return output + escape(text.slice(last));
 }
 
+function updateChapterMarker() {
+  const headings = $('#document-content').getElementsByClassName('document-section');
+  if (!headings.length || $('#text-chapters').childElementCount !== headings.length) return;
+  const top = $('#reading-scroll').getBoundingClientRect().top + 60;
+  let lo = 0, hi = headings.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (headings[mid].getBoundingClientRect().top <= top) lo = mid + 1; else hi = mid;
+  }
+  const index = Math.max(0, lo - 1);
+  const link = $('#text-chapters').children[index];
+  if (link.getAttribute('aria-current') === 'location') return;
+  $('#text-chapters [aria-current]')?.removeAttribute('aria-current');
+  link.setAttribute('aria-current', 'location');
+  $('#compact-chapters').value = String(index);
+}
+
+function gotoTextChapter(index) {
+  $('#document-content').getElementsByClassName('document-section')[index]?.scrollIntoView({ block: 'start', behavior: scrollBehavior() });
+}
+
+$('#compact-chapters').addEventListener('change', e => gotoTextChapter(e.target.value));
+
 function renderText() {
   let lastSection = null;
   let body = '';
+  const sections = [];
   for (const block of active.blocks) {
     if (block.section !== lastSection) {
+      sections.push(block.section);
       body += `<h2 class="document-section">${escape(block.section)}</h2>`;
       lastSection = block.section;
     }
@@ -446,10 +494,16 @@ function renderText() {
     const pageAttribute = block.page ? ` data-page="${Number(block.page)}"` : '';
     body += block.unreadable ? `<p class="pdf-warning"${pageAttribute}>${escape(block.text)}</p>` : `<section class="reading-block"${pageAttribute}><div class="block-tools"><button type="button" data-reading-action="focus" data-block-id="${escape(block.id)}" aria-label="聚焦 ${escape(block.section)} 的段落" title="聚焦段落">${icon('focus')}</button><button type="button" data-reading-action="quote" data-block-id="${escape(block.id)}" aria-label="引用 ${escape(block.section)} 的段落" title="加入引用">${icon('copy')}</button></div><p class="document-paragraph" data-block="${escape(block.id)}" data-section="${escape(block.section)}">${sentenceSegments(block).map(s => `<span data-sentence="${escape(s.id)}">${annotateTerms(s.text)}</span>`).join(' ')}</p></section>`;
   }
+  const hasChapters = sections.length > 1 && active.type !== 'pdf';
+  $('.folio-outline').hidden = !hasChapters;
+  $('#compact-chapters').hidden = !hasChapters;
+  $('#text-chapters').innerHTML = hasChapters ? sections.map((name,i) => `<button type="button" data-text-chapter="${i}">${escape(name)}</button>`).join('') : '';
+  $('#compact-chapters').innerHTML = hasChapters ? sections.map((name,i) => `<option value="${i}">${escape(name)}</option>`).join('') : '';
   const chars = active.blocks.reduce((n, b) => n + b.text.length, 0);
   const minutes = Math.max(1, Math.ceil(chars / 950));
   $('#document-content').className = 'document-content';
-  $('#document-content').innerHTML = `<div class="document-kicker"><span class="doc-type-pill">${active.type === 'sample' ? '教学示例' : escape(active.type.toUpperCase())}</span><span>在原文里理解与提问</span></div><h1>${escape(active.title)}</h1>${active.subtitle ? `<p class="document-subtitle">${escape(active.subtitle)}</p>` : ''}<div class="document-byline"><span>${icon('file')}${escape(active.author || (active.type === 'docx' ? 'Word 正文 · 流式阅读' : '本地文档'))}</span><span>${icon('clock')}约 ${minutes} 分钟</span>${active.pages ? `<span>${active.pages} 页</span>` : ''}</div><div class="reading-hint">${icon('sparkles')}点击词语查看解释，或选中一句话对原文提问。</div>${active.type === 'pdf' ? '<div class="pdf-warning">流式阅读可能改变双栏与公式顺序，可切换“原版”核对排版。</div>' : ''}${body}`;
+  $('#document-content').innerHTML = `<div class="document-kicker"><span class="doc-type-pill">${active.type === 'sample' ? '教学示例' : escape(active.type.toUpperCase())}</span><span>在原文里理解与提问</span></div><h1>${active.id === sampleDocument.id ? 'Understanding <em>Attention</em>' : escape(active.title)}</h1>${active.subtitle ? `<p class="document-subtitle">${escape(active.subtitle)}</p>` : ''}<div class="document-byline"><span>${icon('file')}${escape(active.author || (active.type === 'docx' ? 'Word 正文 · 流式阅读' : '本地文档'))}</span><span>${icon('clock')}约 ${minutes} 分钟</span>${active.pages ? `<span>${active.pages} 页</span>` : ''}</div><div class="reading-hint">${icon('sparkles')}点击词语查看解释，或选中一句话对原文提问。</div>${active.type === 'pdf' ? '<div class="pdf-warning">流式阅读可能改变双栏与公式顺序，可切换“原版”核对排版。</div>' : ''}${body}`;
+  updateChapterMarker();
 }
 
 async function teardownPdf() {
@@ -738,6 +792,11 @@ async function openDocument(id, restorePosition = true, source = null) {
     transfer($('#document-content .pdf-page, #document-content .slide-canvas') || $('#document-content'));
     return;
   }
+  $('.folio-outline').hidden = true;
+  $('#compact-chapters').hidden = true;
+  searchRecord = null;
+  $('#margin-query').value = '';
+  $('#margin-search-status').textContent = '';
   const generation = ++openGeneration;
   const previousDocument = active?.id;
   rememberReader();
@@ -770,7 +829,11 @@ async function openDocument(id, restorePosition = true, source = null) {
   currentRecord = session?.currentRecord || records.find(record => record.id === saved?.recordId && record.docId === active.id) || null;
   selection = session?.selection || (currentRecord ? structuredClone(currentRecord.selected) : saved?.selected || null);
   history = session?.history || conversationHistory(currentRecord, records);
-  panel = session?.panel || 'explain'; previewExpanded = session?.previewExpanded || false;
+  panel = session?.panel || 'explain';
+  if (currentRecord?.result.localKind === 'search') {
+    searchRecord = currentRecord; panel = 'search'; $('#margin-query').value = currentRecord.question;
+  }
+  previewExpanded = session?.previewExpanded || false;
   $('#question').value = saved?.draft || ''; sizeQuestion();
   renderAssistant();
   if (isPresentation() && selection?.region) {
@@ -810,13 +873,12 @@ function updateView() {
   $('.app-shell').dataset.view = view;
   $('#focus-toggle').classList.toggle('hidden', view !== 'reader');
   $('.reader-back').classList.toggle('hidden', view !== 'reader');
-  $('.brand').classList.toggle('hidden', view === 'reader');
   $('#library-view').classList.toggle('hidden', view !== 'library');
   $('#reader-view').classList.toggle('hidden', view !== 'reader');
   $('#reader-workspace').classList.toggle('hidden', view !== 'reader');
   $('#collection-view').classList.toggle('hidden', !['notes', 'terms'].includes(view));
   $$('[data-view]').forEach(b => {
-    const current = b.dataset.view === view;
+    const current = b.dataset.view === view || (view === 'reader' && b.closest('.folio-rail') && b.dataset.view === 'library');
     b.classList.toggle('active', current);
     if (current) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
   });
@@ -827,11 +889,11 @@ function updateView() {
   if (view !== 'reader') { $('#selection-tools').classList.add('hidden'); if (view !== 'library') renderCollection(); }
 }
 
-function quoteHtml(selected) {
+function quoteHtml(selected, compact = false) {
   if (!selected) return '';
   const image = selected.image && /^data:image\/(jpeg|png);base64,/.test(selected.image) ? escape(selected.image) : '';
   const page = selected.quotes?.length ? `原文 · ${selected.quotes.length} 段引用` : selected.page ? '第 ' + selected.page + (selected.sourceType === 'slide' ? ' 张' : ' 页') : '原文';
-  return `<section class="selected-quote"><details class="selection-preview"${previewExpanded ? ' open' : ''}><summary>${image ? `<img class="selection-thumb" src="${image}" alt="选区缩略图">` : `<span class="selection-thumb text-thumb">${icon('note')}</span>`}<span class="selection-summary"><strong>${page} · ${selected.includeImage ? '图片与文字' : '文字选区'}</strong><span>${escape(selected.hasText === false ? '框选的图片区域' : selected.text.slice(0, 75))}</span><small>点击查看选区</small></span>${icon('chevron')}</summary><div class="selection-detail">${image ? `<img class="region-preview" src="${image}" alt="框选区域截图">` : ''}<div class="selected-text">${escape(selected.text)}</div><p class="region-caption">${selected.includeImage ? '提问时发送这张截图及选区文字' : '提问时仅发送选区文字'}</p></div></details><button class="selection-cancel icon-button" data-action="dismiss-selection" aria-label="取消选区" title="取消选区（Esc）">${icon('close')}</button></section>`;
+  return `<section class="selected-quote${compact ? ' compact-quote' : ''}"><details class="selection-preview"${previewExpanded ? ' open' : ''}><summary>${image ? `<img class="selection-thumb" src="${image}" alt="选区缩略图">` : `<span class="selection-thumb text-thumb">${icon('note')}</span>`}<span class="selection-summary"><strong>${page} · ${selected.includeImage ? '图片与文字' : '文字选区'}</strong><span>${escape(selected.hasText === false ? '框选的图片区域' : selected.text.slice(0, 75))}</span><small>点击查看选区</small></span>${icon('chevron')}</summary><div class="selection-detail">${image ? `<img class="region-preview" src="${image}" alt="框选区域截图">` : ''}<div class="selected-text">${escape(selected.text)}</div><p class="region-caption">${selected.includeImage ? '提问时发送这张截图及选区文字' : '提问时仅发送选区文字'}</p></div></details><button class="selection-cancel icon-button" data-action="dismiss-selection" aria-label="取消选区" title="取消选区（Esc）">${icon('close')}</button></section>`;
 }
 
 function renderAssistant() {
@@ -845,9 +907,19 @@ function renderAssistantContent() {
   const target = $('#assistant-body');
   target.setAttribute('aria-live', requestPending ? 'off' : 'polite');
   target.setAttribute('aria-busy', 'false');
+  const aside = $('.assistant-panel');
+  aside.dataset.kind = panel;
+  $('#margin-search').hidden = panel !== 'search';
+  $('#margin-label').textContent = panel === 'search' ? '检索本文' : '页边批注';
+  $('[data-note-number]')?.removeAttribute('data-note-number');
+  if (panel === 'search') {
+    if (searchRecord) renderMatches(searchRecord);
+    else target.replaceChildren();
+    return;
+  }
   if (panel === 'history') {
     const docRecords = records.filter(r => r.docId === active?.id);
-    target.innerHTML = docRecords.length ? docRecords.map(r => `<div class="mini-record"><button data-record="${escape(r.id)}"><strong>${escape(r.result.title)}</strong><p>${escape(r.question || r.selected.text)}</p><span>${timeLabel(r.createdAt)} · ${r.result.mode === 'model' ? '模型解读' : '内置词典 / 原文对照'}</span></button></div>`).join('') : '<div class="empty-collection"><p>本篇还没有阅读记录。<br>选中一段原文，开始第一个问题。</p></div>';
+    target.innerHTML = docRecords.length ? docRecords.map(recordRow).join('') : '<div class="empty-collection"><p>本篇还没有阅读记录。<br>选中一段原文，开始第一个问题。</p></div>';
     return;
   }
   if (requestPending) {
@@ -861,32 +933,104 @@ function renderAssistantContent() {
     return;
   }
   if (currentRecord) { renderAnswer(currentRecord); return; }
+  const connected = modelReady();
   if (selection) {
+    if (!connected) {
+      target.innerHTML = quoteHtml(selection) + '<h2 class="answer-title">检索本篇原文</h2><p class="answer-summary">在下方输入关键词，查看包含它的段落。</p><div class="answer-actions"><button data-action="explain">' + icon('open-book') + '查看选区释义与出处</button></div>';
+      return;
+    }
     const visionNote = selection.image && selection.includeImage && !settings.vision ? `<div class="vision-notice">图片提问需要支持图片输入的模型。${selection.hasText ? '<button data-action="text-only">仅用选区文字提问</button>' : ''}<button data-action="settings">选择视觉模型</button></div>` : '';
     target.innerHTML = quoteHtml(selection) + visionNote + '<h2 class="answer-title">针对选区提问</h2><p class="answer-summary">在下方输入问题，也可以直接解释选区或拆解逻辑。</p><div class="answer-actions"><button data-action="explain">' + icon('sparkles') + '解释选区</button><button data-action="logic">' + icon('layers') + '拆解逻辑</button></div>';
     return;
   }
-  target.innerHTML = `<div class="assistant-welcome"><div class="welcome-hero"><div class="welcome-symbol">${icon('open-book')}</div><h2>选中原文，开始提问。</h2></div><p>点击一个术语，或选中一句话。<br>带着原文，解释、拆解与追问。</p><div class="suggestion-heading">${active?.type === 'sample' ? '从这篇示例开始' : modelReady() ? '模型已就绪，选中原文即可提问' : '连接模型后，可解读导入的文档'}</div>${active?.type === 'sample' ? `<button class="suggestion" data-demo="term" aria-label="解释 “self-attention”">${icon('sparkles')}<div><strong>理解一个概念</strong><small>“self-attention” 是什么意思？</small></div>${icon('arrow-right')}</button><button class="suggestion" data-demo="sentence" aria-label="针对一句话提问">${icon('layers')}<div><strong>读懂一句话</strong><small>定位疑问，再拆解逻辑</small></div>${icon('arrow-right')}</button>` : modelReady() ? '' : `<button class="suggestion" data-action="settings">${icon('settings')}<div><strong>设置问答模型</strong><small>连接你的模型，继续追问原文</small></div>${icon('arrow-right')}</button>`}</div>`;
+  const sample = active?.type === 'sample';
+  const examples = sample ? `<div class="suggestion-heading">从这篇示例开始</div><button class="suggestion" data-demo="term">${icon('sparkles')}<div><strong>理解一个概念</strong><small>“self-attention” 是什么意思？</small></div>${icon('arrow-right')}</button>` : '';
+  const sentence = sample && connected ? `<button class="suggestion" data-demo="sentence">${icon('layers')}<div><strong>读懂一句话</strong><small>定位疑问，再拆解逻辑</small></div>${icon('arrow-right')}</button>` : '';
+  target.innerHTML = `<div class="assistant-welcome"><div class="welcome-hero"><div class="welcome-symbol">${icon('open-book')}</div><h2>${connected ? '选中原文，开始提问。' : '查找原文段落'}</h2></div><p>${connected ? '点击术语或选中一句话，结合上下文提问。' : '在下方输入关键词，或点击文中带点线的术语查看释义。'}</p>${examples}${sentence}</div>`;
 }
+
+function alignMargin() {
+  const aside = $('.assistant-panel');
+  if (aside.dataset.kind !== 'note' || view !== 'reader' || !matchMedia('(min-width:901px)').matches) return;
+  const anchor = $('[data-note-number]');
+  const top = anchor ? anchor.getBoundingClientRect().top - $('#reader-view').getBoundingClientRect().top : 28;
+  aside.style.setProperty('--note-offset', Math.max(14, Math.min(top, $('#reader-view').clientHeight - 345)) + 'px');
+}
+
+function openMarginSearch(trigger) {
+  if (requestPending) { toast('请先完成或停止当前解读。'); return; }
+  readingTools?.closeComparison();
+  panel = 'search'; workspaceLayout.revealAssistant(trigger); renderAssistant(); $('#margin-query').focus({ preventScroll: true });
+}
+
+function renderMatches(record) {
+  const q = record.question || record.result.title;
+  const items = record.contexts;
+  const total = record.result.totalMatches ?? items.length;
+  $('#assistant-body').innerHTML = `<h2 class="answer-title search-title">${escape(q)}</h2><p class="match-count">找到 ${total} 个段落${total > items.length ? '，显示前 ' + items.length + ' 个' : ''}</p><div class="margin-matches">${items.map(block => {
+    const offset = block.text.toLocaleLowerCase().indexOf(q.toLocaleLowerCase());
+    const sample = offset < 0 ? escape(block.text.slice(0,140)) : (offset > 45 ? '…' : '') + escape(block.text.slice(Math.max(0,offset-45),offset)) + '<mark>' + escape(block.text.slice(offset,offset+q.length)) + '</mark>' + escape(block.text.slice(offset+q.length,offset+q.length+80));
+    return `<button class="source-link" data-source="${escape(block.id)}" data-source-record="${escape(record.id)}"><small>${escape([sourceLocation(record,block), block.section].filter(Boolean).join(' · '))}</small><span>${sample}</span></button>`;
+  }).join('')}</div>`;
+}
+
+async function searchDocument(query) {
+  if (!active || requestPending || !query.trim()) return;
+  const doc = active;
+  const { contexts, totalMatches } = searchTextBlocks(doc.blocks, query);
+  panel = 'search'; $('#margin-query').value = query; workspaceLayout.revealAssistant();
+  if (!totalMatches) {
+    searchRecord = null; renderAssistant(); $('#margin-search-status').textContent = '本文未找到匹配文字，可换一个关键词。'; return;
+  }
+  $('#margin-search-status').textContent = '';
+  const first = contexts[0], selected = { text: query, blockId:first.id, page:first.page };
+  const result = { mode:'local', localKind:'search', title:query, summary:first.text, context:'', logic:[], limitations:'', sources:contexts.map(b=>b.id), totalMatches };
+  const record = { id:crypto.randomUUID(), docId:doc.id, docTitle:doc.title, selected, question:query, action:'ask', contexts, result, createdAt:Date.now(), starred:false, parentId:null };
+  const pending = storage('records','put',record);
+  records.unshift(record); searchRecord = record; updateCounts(); renderAssistant(); $('#assistant-body').scrollTop = 0;
+  try { await pending; } catch {
+    records = records.filter(r => r.id !== record.id);
+    updateCounts(); toast('本机存储未能保存这条检索记录。');
+  }
+}
+
+$('#margin-search').addEventListener('submit', event => { event.preventDefault(); void searchDocument($('#margin-query').value.trim()); });
 
 function renderAnswer(record) {
   const r = record.result;
+  if (r.localKind === 'search') {
+    renderMatches(record);
+    return;
+  }
   const dictionaryResult = r.localKind === 'dictionary' || !r.localKind && record.action === 'explain' && !!findTerm(record.selected.text);
   const sources = record.contexts.filter(c => r.sources.includes(c.id));
+  if (dictionaryResult && r.mode === 'local' && !record.status) {
+    const anchor = record.contexts.find(block => block.id === record.selected.blockId);
+    const location = sourceLocation(record, anchor);
+    const [word, gloss] = r.title.split(' · ');
+    $('.assistant-panel').dataset.kind = expandNoteForm ? 'note-compose' : 'note';
+    $('#margin-label').textContent = [location, '页边批注'].filter(Boolean).join(' · ');
+    const block = anchor && record.docId === active.id ? $('#document-content').querySelector('[data-block="' + CSS.escape(anchor.id) + '"]') : null;
+    if (block) block.closest('.reading-block').dataset.noteNumber = String(active.blocks.findIndex(b => b.id === anchor.id) + 1);
+    const jump = anchor ? `<button data-source="${escape(anchor.id)}" data-source-record="${escape(record.id)}">${icon('link')}核对${escape(location)}</button>` : '';
+    $('#assistant-body').innerHTML = `<div class="folio-definition"><h2 class="answer-title">${escape(word)}</h2><p class="folio-gloss">${escape(gloss || '')}</p><p class="folio-copy">${escape(r.summary)}</p><small>${escape(['内置词典',anchor?.section].filter(Boolean).join(' · '))}</small><div class="folio-actions">${jump}<button data-action="note-star" aria-pressed="${!!record.starred}">${icon(record.starred ? 'check' : 'bookmark')}${record.starred ? '已存术语本' : '存入术语本'}</button></div><details><summary>释义与来源</summary>${r.context ? `<p>${escape(r.context)}</p>` : ''}<p>${escape(r.limitations || '')}</p>${sources.map(c => `<button data-source="${escape(c.id)}" data-source-record="${escape(record.id)}">核对${escape(sourceLocation(record,c))}</button>`).join(' ')}</details><button class="note-compose-link" data-action="${modelReady() ? 'note-compose' : 'search-document'}">${modelReady() ? '针对选区提问' : '检索本文'} ↗</button></div>`;
+    alignMargin();
+    return;
+  }
   const previousTurns = conversationTurns(record, records).slice(0, -1);
   const sourceLinks = (items, sourceRecord) => `<div class="source-links">${items.map((c, i) => `<button class="source-link" data-source="${escape(c.id)}" data-source-record="${escape(sourceRecord.id)}" title="${escape(c.text)}">${i + 1} · ${escape(c.page ? '第 ' + c.page + (sourceRecord.selected.sourceType === 'slide' ? ' 张' : ' 页') : c.section || '原文')}${icon('arrow-right')}</button>`).join('')}</div>`;
   const thread = previousTurns.length ? `<details class="answer-thread"><summary>前文 · ${previousTurns.length} 轮问答${icon('chevron')}</summary><div class="thread-turns">${previousTurns.map(turn => `<details class="thread-turn"><summary>${escape(turnQuestion(turn))}${icon('chevron')}</summary><div class="prose">${renderExplanation(turn.result.summary)}</div>${sourceLinks(turn.contexts.filter(c => turn.result.sources.includes(c.id)), turn)}</details>`).join('')}</div></details>` : '';
   const question = record.question ? `<p class="answer-question">${escape(record.question)}</p>` : '';
   const detail = (title, content, open = false) => `<details class="answer-detail"${open ? ' open' : ''}><summary>${title}${icon('chevron')}</summary>${content}</details>`;
   const background = r.background ? detail('知识补充', `<div class="answer-mode">通用背景知识</div><div class="answer-context prose">${renderExplanation(r.background)}</div>`) : '';
-  $('#assistant-body').innerHTML = `${quoteHtml(record.selected)}${thread}
+  $('#assistant-body').innerHTML = `${quoteHtml(record.selected, dictionaryResult && r.mode === 'local')}${thread}
     <div class="answer-heading"><h2 class="answer-title">${escape(r.title)}</h2><span class="answer-mode">${record.status === 'stopped' ? '已停止 · 部分回答' : record.status === 'failed' ? '生成中断 · 部分回答' : r.mode === 'model' ? (r.briefOnly ? '语境短释义' : '模型解读 · ' + escape(record.depth)) + (r.cached ? ' · 本机缓存' : '') : dictionaryResult ? '内置词典 · 未调用模型' : '原文对照 · 未调用模型'}</span></div>
     ${question}<div class="answer-summary prose">${renderExplanation(r.summary)}</div>
     ${r.context ? r.context.length <= 140 ? `<section class="answer-context-inline"><h3>本文语境</h3><div class="prose">${renderExplanation(r.context)}</div></section>` : detail('本文语境', `<div class="answer-context prose">${renderExplanation(r.context)}</div>`) : ''}${background}
     ${r.logic.length ? detail('逻辑拆解', `<ol class="answer-logic">${r.logic.map(item => `<li class="prose">${renderExplanation(item)}</li>`).join('')}</ol>`, record.action === 'logic') : ''}
-    ${sources.length ? `<div class="answer-sources"><span>${r.mode === 'model' ? '原文定位' : '相关原文'}</span>${sourceLinks(sources, record)}</div>` : ''}
-    ${r.limitations ? `<div class="answer-limits">${escape(r.limitations)}</div>` : ''}${record.status ? `<div class="answer-actions"><button data-action="regenerate-answer">重新生成这条回答</button></div>` : ''}
-    ${r.mode !== 'model' ? `<div class="answer-actions"><button data-action="models">${icon('message')}连接模型，按本文语境解释</button></div>` : ''}`;
+    ${sources.length ? `<details class="answer-sources" ${r.localKind === 'search' ? 'open' : ''}><summary>核对原文 · ${sources.length} 处</summary>${sourceLinks(sources, record)}</details>` : ''}
+    ${r.limitations ? detail('解读说明', `<p class="answer-limits">${escape(r.limitations)}</p>`) : ''}${record.status ? `<div class="answer-actions"><button data-action="regenerate-answer">重新生成这条回答</button></div>` : ''}
+    `;
 }
 
 function closeTermPeek(keepRequest = false, restoreFocus = false, animate = true) {
@@ -921,7 +1065,7 @@ function renderTermPeek() {
   const unknown = result?.mode === 'local' && result.localKind === 'context';
   const label = pending ? '生成中…' : error ? '未完成' : result?.cached ? '本机缓存' : result?.mode === 'model' ? '语境释义' : unknown ? '未收录' : '内置词典';
   const copy = result?.brief || result?.summary;
-  peek.innerHTML = `<div class="term-peek-heading"><strong>${escape(selected.text)}</strong><span class="term-peek-label">${label}</span>${result?.cached ? `<button class="icon-button" data-action="retry-peek" aria-label="重新生成短释义" title="重新生成短释义">${icon('refresh')}</button>` : ''}<button class="icon-button" data-action="close-peek" aria-label="关闭术语解释">${icon('close')}</button></div><div class="term-peek-copy">${escape(error || (copy ? briefExplanation(copy) : pending ? '正在结合语境解读…' : ''))}</div><div class="term-peek-actions">${error ? '<button data-action="retry-peek">重试</button><button data-action="models">模型连接</button>' : unknown ? '<button data-action="models">连接模型解释' + icon('arrow-right') + '</button><button data-action="peek-detail">查看原文</button>' : '<button data-action="peek-detail">继续解读' + icon('arrow-right') + '</button><button data-action="ask-focus">追问</button>'}</div>`;
+  peek.innerHTML = `<div class="term-peek-heading"><strong>${escape(selected.text)}</strong><span class="term-peek-label">${label}</span>${result?.cached ? `<button class="icon-button" data-action="retry-peek" aria-label="重新生成短释义" title="重新生成短释义">${icon('refresh')}</button>` : ''}<button class="icon-button" data-action="close-peek" aria-label="关闭术语解释">${icon('close')}</button></div><div class="term-peek-copy">${escape(error || (copy ? briefExplanation(copy) : pending ? '正在结合语境解读…' : ''))}</div><div class="term-peek-actions">${error ? '<button data-action="retry-peek">重试</button><button data-action="models">模型连接</button>' : unknown ? '<button data-action="models">连接模型解释' + icon('arrow-right') + '</button><button data-action="peek-detail">查看原文</button>' : '<button data-action="peek-detail">继续解读' + icon('arrow-right') + '</button><button data-action="ask-focus">' + (modelReady() ? '追问' : '检索原文') + '</button>'}</div>`;
   peek.setAttribute('aria-busy', String(pending));
   peek.classList.remove('hidden'); positionTermPeek();
   if (entering) move(peek, [{ opacity: 0, transform: 'translateY(4px) scale(.97)' }, { opacity: 1, transform: 'none' }], 200);
@@ -930,12 +1074,27 @@ function renderTermPeek() {
 
 function timeLabel(timestamp) { return new Date(timestamp).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Shanghai' }); }
 
+function sourceLocation(record, block) {
+  if (!block) return '';
+  const doc = documents.find(d => d.id === record.docId);
+  if (block.page) return '第 ' + block.page + (doc?.slides || record.selected?.sourceType === 'slide' ? ' 张' : ' 页');
+  const index = doc?.blocks.findIndex(b => b.id === block.id) ?? -1;
+  return index >= 0 ? '第 ' + (index + 1) + ' 段' : block.section || '原文';
+}
+
+function recordRow(record) {
+  const search = record.result.localKind === 'search';
+  const block = search ? record.contexts[0] : record.contexts.find(b => b.id === record.selected.blockId);
+  const type = search ? '本文检索 · ' + (record.result.totalMatches ?? record.contexts.length) + ' 个段落' : record.result.mode === 'model' ? '模型问答' : record.result.localKind === 'dictionary' ? '词典释义' : '原文对照';
+  return `<button type="button" class="folio-row" data-record="${escape(record.id)}"><span><strong>${escape(recordTitle(record))}</strong><small>${escape([type,record.docTitle,sourceLocation(record,block)].filter(Boolean).join(' · '))}</small></span>${icon('arrow-right')}</button>`;
+}
+
 function renderCollection() {
   $('#collection-title').textContent = view === 'terms' ? '我的术语本' : '阅读记录';
   $('#collection-description').textContent = view === 'terms' ? '记住概念，也保留它出现的语境。' : '保存的疑问与解读，随时回到原文。';
   const query = $('#record-search').value.toLowerCase().trim();
   const filtered = records.filter(r => (view !== 'terms' || r.starred) && `${r.result.title} ${r.result.summary} ${r.selected.text} ${r.question} ${r.docTitle}`.toLowerCase().includes(query));
-  $('#records-list').innerHTML = filtered.length ? filtered.map(r => `<article class="record-card"><div class="record-card-meta"><span>${escape(r.docTitle)}</span><span>${timeLabel(r.createdAt)}</span></div><h2>${escape(r.result.title)}</h2><blockquote>${escape(r.selected.text)}</blockquote><p>${escape(r.result.summary)}</p><div class="record-card-footer"><button data-record="${escape(r.id)}">${icon('open-book')}查看解读</button><button data-delete-record="${escape(r.id)}" aria-label="删除这条记录">${icon('trash')}</button></div></article>`).join('') : `<div class="empty-collection">${icon(view === 'terms' ? 'bookmark' : 'note')}<p>${query ? '没有找到匹配的记录。' : view === 'terms' ? '术语本还空着。<br>在解读中点击“加入术语本”，保存值得记住的概念。' : '还没有阅读记录。<br>打开文档，选中内容，开始提问。'}</p></div>`;
+  $('#records-list').innerHTML = filtered.length ? filtered.map(r => `<article class="record-card">${recordRow(r)}<button class="icon-button" data-delete-record="${escape(r.id)}" aria-label="删除这条记录">${icon('trash')}</button></article>`).join('') : `<div class="empty-collection">${icon(view === 'terms' ? 'bookmark' : 'note')}<p>${query ? '没有找到匹配的记录。' : view === 'terms' ? '术语本还空着。<br>在解读中点击“加入术语本”，保存值得记住的概念。' : '还没有阅读记录。<br>打开文档，选中内容，开始提问。'}</p></div>`;
 }
 
 function setSelection(value, range, inline = false) {
@@ -1196,10 +1355,16 @@ async function askTermPeek(force = false) {
 async function promoteTermPeek(focusQuestion = false) {
   const state = termPeek;
   if (!state || active.id !== state.docId) return;
-  const origin = { rect: $('#term-peek').getBoundingClientRect(), content: $('#term-peek').cloneNode(true) };
+  expandNoteForm = focusQuestion;
+  const origin = { rect: $('#term-peek').getBoundingClientRect(), content: $('#term-peek').cloneNode(true), trigger: state.trigger };
   closeTermPeek(true, false, false);
   stopRequest();
   setSelection(state.selected, state.range);
+  if (focusQuestion && !modelReady()) {
+    state.controller?.abort(); panel = 'search';
+    workspaceLayout.promoteAssistant(origin); renderAssistant(); $('#margin-query').focus({ preventScroll:true });
+    return;
+  }
   state.promoted = true; state.focusQuestion = focusQuestion; state.panelGeneration = requestGeneration;
   workspaceLayout?.promoteAssistant(origin, { focusQuestion });
   if (state.pending) {
@@ -1247,6 +1412,11 @@ async function ask(action, question = '', surface = 'panel', force = false) {
   readingTools?.closeComparison();
   if (surface !== 'peek') { closeTermPeek(); workspaceLayout?.revealAssistant(); }
   previewExpanded = false;
+  if (action === 'ask' && (!modelReady() || (force && currentRecord?.result.localKind === 'search'))) {
+    await searchDocument(question);
+    if (searchRecord && $('#question').value.trim() === question) $('#question').value = '';
+    return;
+  }
   if (!selection && !readingTools?.quotes.length) { toast('请先点击词语或选中一段原文。'); return; }
   if (settings.enabled && !modelReady()) { toast('请在设置中补充模型信息或密钥。'); showSettings('models'); return; }
   const candidate = force && currentRecord ? structuredClone(currentRecord.selected) : structuredClone(readingTools?.combined() || selection);
@@ -1327,7 +1497,11 @@ async function showRecord(id) {
   view = 'reader'; updateView();
   workspaceLayout?.revealAssistant();
   stopRequest();
-  selection = structuredClone(record.selected); currentRecord = record; panel = 'explain'; history = [];
+  selection = structuredClone(record.selected); currentRecord = record; expandNoteForm = false;
+  panel = record.result.localKind === 'search' ? 'search' : 'explain';
+  $('#margin-search-status').textContent = '';
+  if (panel === 'search') { searchRecord = record; $('#margin-query').value = record.question; }
+  history = [];
   history = conversationHistory(record, records);
   if (!documents.some(d => d.id === record.docId)) {
     selection = null;
@@ -1699,6 +1873,7 @@ let scrollTimer;
 $('#reading-scroll').addEventListener('scroll', () => {
   closeTermPeek();
   if (view !== 'reader' || restoringPosition || pdfPaneMotion) return;
+  updateChapterMarker(); alignMargin();
   updateProgress(); $('#selection-tools').classList.add('hidden'); clearTimeout(scrollTimer);
   scrollTimer = setTimeout(() => rememberReader(), 350);
 }, { passive: true });
@@ -1757,9 +1932,10 @@ document.addEventListener('click', async event => {
   try {
     if (button.dataset.close) { if (importing && button.dataset.close === 'import-dialog') return toast('正在解析文档，请稍候。'); await closeDialog($('#' + button.dataset.close)); return; }
     if (button.dataset.libraryFilter) { navigateView('library'); libraryState.filter = button.dataset.libraryFilter; libraryState.scrollTop = 0; $('#library-view').scrollTop = 0; renderLibrary(); persistLibrary(); return; }
+    if (button.hasAttribute('data-text-chapter')) { gotoTextChapter(button.dataset.textChapter); return; }
     if (button.dataset.view) { navigateView(button.dataset.view); return; }
     if (button.dataset.document) { await openDocument(button.dataset.document, true, button.querySelector('.document-cover') || $('#resume-thumbnail .document-cover')); return; }
-    if (button.dataset.panel) { const changed = panel !== button.dataset.panel; panel = button.dataset.panel; renderAssistant(); if (changed) revealSurface($('#assistant-body'), 3); return; }
+    if (button.dataset.panel) { if (button.dataset.panel === 'explain' && currentRecord?.result.localKind === 'search') currentRecord = null; const changed = panel !== button.dataset.panel; panel = button.dataset.panel; renderAssistant(); if (changed) revealSurface($('#assistant-body'), 3); return; }
     if (button.dataset.selectMode) { selectMode = button.dataset.selectMode; setPressed('[data-select-mode]', b => b === button); return; }
     if (button.dataset.pdfMode) { await changePdfMode(button.dataset.pdfMode); return; }
     if (button.dataset.pageLayout) { changePdfPageLayout(button.dataset.pageLayout); return; }
@@ -1781,7 +1957,7 @@ document.addEventListener('click', async event => {
       setPressed('[data-import-tab]', b => b === button); return;
     }
     if (button.dataset.record) { await showRecord(button.dataset.record); return; }
-    if (button.dataset.source) { await jumpToSource(button.dataset.source, records.find(r => r.id === button.dataset.sourceRecord) || currentRecord); return; }
+    if (button.dataset.source) { await jumpToSource(button.dataset.source, records.find(r => r.id === button.dataset.sourceRecord) || (panel === 'search' ? searchRecord : currentRecord)); return; }
     if (button.dataset.followup) { await ask('ask', button.dataset.followup); return; }
     if (button.dataset.deleteDocument) {
       const doc = documents.find(d => d.id === button.dataset.deleteDocument);
@@ -1800,6 +1976,7 @@ document.addEventListener('click', async event => {
       if (await confirmRemoval('移除这条阅读记录？', '移除后，该记录也会从术语本中消失。可先导出备份。')) {
         await storage('records', 'delete', button.dataset.deleteRecord); records = records.filter(r => r.id !== button.dataset.deleteRecord);
         if (currentRecord?.id === button.dataset.deleteRecord) currentRecord = null;
+        if (searchRecord?.id === button.dataset.deleteRecord) searchRecord = null;
         updateCounts(); renderCollection();
       }
       return;
@@ -1815,6 +1992,12 @@ document.addEventListener('click', async event => {
       return;
     }
     const action = button.dataset.action;
+    const displayedRecord = panel === 'search' ? searchRecord : currentRecord;
+    if (action === 'theme-toggle') {
+      settings.theme = settings.theme === 'graphite' ? 'gray' : 'graphite'; applyTheme(); persistPreferences(); return;
+    }
+    if (action === 'search-document') { openMarginSearch(button); return; }
+    if (action === 'note-compose') { panel = 'explain'; expandNoteForm = true; renderAssistant(); $('#question').focus({ preventScroll:true }); return; }
     if (action === 'feature-previous' || action === 'feature-next') {
       const filtered = filterDocuments(documents, libraryState.filter, libraryState.query);
       if (!filtered.length) return;
@@ -1838,7 +2021,10 @@ document.addEventListener('click', async event => {
     else if (action === 'focus-assistant-question') workspaceLayout?.finishPromotion(true);
     else if (action === 'peek-detail') await promoteTermPeek();
     else if (action === 'retry-peek') await askTermPeek(true);
-    else if (action === 'regenerate-answer' && currentRecord) await ask(currentRecord.action, currentRecord.question, 'panel', true);
+    else if (action === 'regenerate-answer' && displayedRecord) {
+      if (displayedRecord.result.localKind === 'search') await searchDocument(displayedRecord.question);
+      else await ask(displayedRecord.action, displayedRecord.question, 'panel', true);
+    }
     else if (action === 'text-only' && selection?.hasText) { setSelection({ ...selection, includeImage: false }); renderAssistant(); toast('接下来的提问只发送选区文字。'); }
     else if (action === 'slide-previous' || action === 'slide-next') slideReader.jump(slideReader.current + (action === 'slide-next' ? 1 : -1), scrollBehavior());
     else if (action === 'explain' || action === 'logic') await ask(action);
@@ -1852,11 +2038,11 @@ document.addEventListener('click', async event => {
     else if (action === 'dismiss-selection') { stopRequest(); clearSelection(); currentRecord = null; window.getSelection()?.removeAllRanges(); renderAssistant(); rememberReader(); }
     else if (action === 'clear-answer') { stopRequest(); clearSelection(); currentRecord = null; window.getSelection()?.removeAllRanges(); renderAssistant(); rememberReader(); }
     else if (action === 'cancel-request') { closeTermPeek(); stopRequest(); renderAssistant(); $('#question-status').textContent = '已停止生成，问题仍保留。'; rememberReader(); }
-    else if (action === 'star-current' && currentRecord) {
-      currentRecord.starred = !currentRecord.starred; await storage('records', 'put', currentRecord);
-      updateCounts(); updateComposer(); toast(currentRecord.starred ? '已加入术语本。' : '已从术语本移除。');
+    else if ((action === 'star-current' || action === 'note-star') && displayedRecord) {
+      displayedRecord.starred = !displayedRecord.starred; await storage('records', 'put', displayedRecord);
+      updateCounts(); renderAssistant(); if (action === 'note-star') $('[data-action="note-star"]')?.focus({ preventScroll:true }); toast(displayedRecord.starred ? '已加入术语本。' : '已从术语本移除。');
     }
-    else if (action === 'copy-answer' && currentRecord) { await navigator.clipboard.writeText(exportMarkdown([currentRecord], documents)); toast('解读与原文依据已复制。'); }
+    else if (action === 'copy-answer' && displayedRecord) { await navigator.clipboard.writeText(exportMarkdown([displayedRecord], documents)); toast('解读与原文依据已复制。'); }
     else if (action === 'export') {
       const subset = view === 'terms' ? records.filter(r => r.starred) : records;
       if (!subset.length) return toast('还没有可导出的记录。');
@@ -1932,7 +2118,11 @@ async function init() {
       if (position && view === 'reader' && active?.id === documentId) requestAnimationFrame(() => { restoreReadingPosition(position); requestAnimationFrame(() => rememberReader()); });
     } catch { toast('页面重绘失败，请切换阅读模式重试。'); }
   } });
-  readingTools = new ReadingTools({ getDoc: () => active, getSelection: () => selection, getRange: () => selectionRange, layout: () => workspaceLayout,
+  readingTools = new ReadingTools({ compose: () => {
+    if (!modelReady()) { openMarginSearch($('#open-quotes')); return; }
+    panel = 'explain'; expandNoteForm = true; workspaceLayout.revealAssistant($('#open-quotes'));
+    renderAssistant(); $('#question').focus({ preventScroll:true });
+  }, getDoc: () => active, getSelection: () => selection, getRange: () => selectionRange, layout: () => workspaceLayout,
     readPosition: readingPositionSnapshot, restorePosition: restoreReadingPosition, rangeOffsets: rangeForOffsets, renderPage: renderPdfPage,
     remember: rememberReader, onQuotes: updateComposer, onError: toast,
     modelIdentity: () => JSON.stringify([settings.endpoint, settings.model, settings.profileId]),

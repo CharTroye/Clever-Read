@@ -6,12 +6,44 @@ export function initWorkspaceLayout(prefix, { beforeChange = () => null, duringC
   const toggle = document.querySelector('#focus-toggle'), separator = document.querySelector('#assistant-resizer');
   let saved = {}; try { saved = JSON.parse(localStorage.getItem(prefix + '-reader-layout') || '{}'); } catch {}
   const assistant = document.querySelector('.assistant-panel');
+  const sheet = document.querySelector('#assistant-sheet');
+  const closeSheet = document.querySelector('#sheet-close');
+  const compact = matchMedia('(max-width:900px)');
+  let returnTarget = toggle;
+  function sizeSheet() {
+    if (!sheet.open || !window.visualViewport) return;
+    const viewport = window.visualViewport;
+    sheet.style.setProperty('--visible-height', viewport.height + 'px');
+    sheet.style.bottom = Math.max(0, innerHeight - viewport.height - viewport.offsetTop) + 'px';
+  }
+  function syncSheet() {
+    const show = compact.matches && !focused && shell.dataset.view === 'reader';
+    if (show && !sheet.open) {
+      sheet.append(assistant);
+      sheet.showModal();
+      sizeSheet();
+      closeSheet.focus({ preventScroll: true });
+    } else if (!show && sheet.open) {
+      const previous = document.activeElement;
+      sheet.close();
+      sheet.after(assistant);
+      if (!focused && assistant.contains(previous)) previous.focus({ preventScroll: true });
+      else if (shell.dataset.view === 'reader') (returnTarget?.isConnected ? returnTarget : toggle).focus({ preventScroll: true });
+      returnTarget = toggle;
+    }
+  }
+  window.visualViewport?.addEventListener('resize', sizeSheet);
+  window.visualViewport?.addEventListener('scroll', sizeSheet);
+  closeSheet.addEventListener('click', () => change(true));
+  sheet.addEventListener('cancel', event => { event.preventDefault(); change(true); });
+  sheet.addEventListener('click', event => { if (event.target === sheet) change(true); });
   const workspace = document.querySelector('#reader-workspace'), outline = document.querySelector('#outline-panel');
   let focused = true, width = Math.max(320, Math.min(520, Number(saved.width) || 360)), drag = null, promotion = null, questionFocus = false, lastWidth = 0;
   let paneFrame = 0, paneValue = 0, paneVelocity = 0, paneTarget = 0, paneTime = 0, panePosition = null;
   let outlineValue = 0, outlineVelocity = 0, outlineTarget = 0, outlineWidth = 244, workspaceWidth = workspace.clientWidth;
   let paneGeometry = null;
-  const livePdf = () => shell.dataset.view === 'reader' && !!reader.querySelector('.pdf-pages') && reader.dataset.compare !== 'true' && matchMedia('(min-width:801px)').matches;
+  const fixedMargin = () => !compact.matches && shell.dataset.view === 'reader' && reader.dataset.compare !== 'true' && !!reader.querySelector('#document-content.document-content');
+  const livePdf = () => shell.dataset.view === 'reader' && !!reader.querySelector('.pdf-pages') && reader.dataset.compare !== 'true' && !compact.matches;
   function stopPane() { cancelAnimationFrame(paneFrame); paneFrame = 0; paneVelocity = outlineVelocity = 0; paneTime = 0; delete shell.dataset.paneMoving; }
   function preparePane(position) {
     if (paneFrame) return;
@@ -44,7 +76,7 @@ export function initWorkspaceLayout(prefix, { beforeChange = () => null, duringC
     if (readerWidth) {
       const desktop = matchMedia('(min-width:801px)').matches;
       const compare = reader.dataset.compare === 'true';
-      const shown = live ? paneFrame ? Math.max(0, Math.min(visible, paneValue)) : focused ? 0 : visible : !focused ? visible : 0;
+      const shown = compact.matches ? 0 : live ? paneFrame ? Math.max(0, Math.min(visible, paneValue)) : focused ? 0 : visible : !focused ? visible : 0;
       const fraction = visible ? Math.min(1, shown / visible) : 0;
       const available = (compare && desktop ? readerWidth / 2 : readerWidth) - (desktop && !compare ? shown + 8 * fraction : 0) - (desktop ? 56 : 36);
       const pageWidth = Math.max(160, Math.min(live ? 1160 - 200 * fraction : focused ? 1160 : 960, available));
@@ -68,6 +100,7 @@ export function initWorkspaceLayout(prefix, { beforeChange = () => null, duringC
     if (!geometryOnly) {
       shell.dataset.focus = String(focused);
       assistant.inert = focused && !promotion; assistant.setAttribute('aria-hidden', String(focused && !promotion));
+      syncSheet();
       toggle.setAttribute('aria-pressed', String(!focused));
       toggle.setAttribute('aria-label', focused ? '展开原文解读' : '返回专注阅读');
       toggle.title = focused ? '展开原文解读' : '返回专注阅读';
@@ -110,6 +143,13 @@ export function initWorkspaceLayout(prefix, { beforeChange = () => null, duringC
   function change(next, { panelMotion = true, animate = true, promoting = false } = {}) {
     if (!promoting) cancelPromotion();
     if (next === focused) { update(); return; }
+    if ((compact.matches || fixedMargin()) && shell.dataset.view === 'reader') {
+      const restore = next && !compact.matches;
+      focused = next;
+      update();
+      if (restore) (returnTarget?.isConnected ? returnTarget : toggle).focus({ preventScroll:true });
+      return;
+    }
     const position = paneFrame ? panePosition : beforeChange();
     if (livePdf() && !promoting) {
       preparePane(position);
@@ -153,13 +193,14 @@ export function initWorkspaceLayout(prefix, { beforeChange = () => null, duringC
   update();
   function promoteAssistant(origin, { focusQuestion = false } = {}) {
     cancelPromotion(); questionFocus = focusQuestion;
+    returnTarget = origin.trigger || toggle;
     if (livePdf()) {
       questionFocus = false; change(false);
       if (focusQuestion) document.querySelector('#question').focus({ preventScroll: true });
       return;
     }
     const complete = () => { promotion = null; if (questionFocus) document.querySelector('#question').focus({ preventScroll: true }); questionFocus = false; };
-    if (!focused || !matchMedia('(min-width:801px)').matches) { change(false); if (focusQuestion) document.querySelector('#question').focus({ preventScroll: true }); return; }
+    if (!focused || compact.matches || fixedMargin()) { change(false); if (focusQuestion) document.querySelector('#question').focus({ preventScroll: true }); return; }
     const visible = setWidth(width), rect = reader.getBoundingClientRect(), style = getComputedStyle(assistant);
     const ml = parseFloat(style.marginLeft) || 0, mr = parseFloat(style.marginRight) || 0, mt = parseFloat(style.marginTop) || 0, mb = parseFloat(style.marginBottom) || 0;
     assistant.inert = false; assistant.setAttribute('aria-hidden', 'false');
@@ -167,7 +208,7 @@ export function initWorkspaceLayout(prefix, { beforeChange = () => null, duringC
     // Reduced motion completes synchronously, before a handle is returned.
     if (!promotion) { update(); complete(); }
   }
-  return { revealAssistant() { if (!promotion) change(false); }, hideAssistant() { change(true); }, promoteAssistant, cancelPromotion,
+  return { revealAssistant(trigger) { if (trigger && !assistant.contains(trigger)) returnTarget = trigger; if (!promotion) change(false); }, hideAssistant() { change(true); }, promoteAssistant, cancelPromotion,
     setOutlineOpen(open, position) {
       if (!livePdf()) return false;
       preparePane(position);

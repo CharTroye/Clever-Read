@@ -1,0 +1,56 @@
+/* Keep the book cover and its management menu together when the library has one title. */
+#featured-actions:empty, #sheet-close { display:none; }
+#featured-actions:not(:empty) { position:absolute; right:0; top:12px; }
+#library-view.single-document .resume-reading {
+  grid-template-columns:clamp(100px,15vw,158px) minmax(0,1fr);
+  align-items:center; gap:clamp(22px,4vw,58px); min-height:0; padding:24px 36px 24px 0;
+}
+.single-document .resume-deck { grid-column:1; grid-row:1; width:min(100%,138px); height:auto; aspect-ratio:3/4; }
+.single-document .resume-document { grid-column:2; grid-row:1; gap:16px; }
+.single-document :is(.resume-index,.deck-sheet,.resume-progress) { display:none; }
+.resume-thumbnail .document-cover .cover-title { font-size:clamp(13px,1.15vw,17px); line-height:1.18; letter-spacing:-.025em; text-wrap:balance; }
+.single-document .resume-thumbnail .cover-title { font-size:clamp(12px,1.02vw,15px); }
+#document-content.document-content:not(.pdf-pages):not(.ppt-slides) > :is(.reading-block,.document-section,h1,.document-kicker,.document-byline,.document-subtitle,.pdf-warning) {
+  max-width:calc(var(--body-size,18px) * 38); margin-inline:auto;
+}
+:root[data-theme="graphite"] #document-content.document-content {
+  color-scheme:dark; color:var(--reading-ink,var(--ink)); background:var(--reading-paper,var(--paper)); border-color:var(--reading-edge,var(--line));
+}
+:root[data-theme="graphite"] #document-content.document-content :is(h1,.document-section,.document-paragraph) { color:inherit; }
+:root[data-theme="graphite"] #document-content.document-content :is(.document-kicker,.doc-type-pill,.document-subtitle,.document-byline) { color:var(--reading-muted,var(--muted)); border-color:var(--line); }
+:root[data-theme="graphite"] #document-content.document-content .term-inline:is(:hover,:focus-visible) { background:var(--accent-soft); }
+#document-content .term-inline { border-bottom:1px dotted var(--muted); }
+#document-content .term-inline:is(:hover,:focus-visible) { color:var(--accent); border-bottom:1px solid currentColor; }
+.selected-quote.compact-quote .selection-summary > span { display:none; }
+.answer-heading .answer-mode, .source-links .source-link { font-size:12px; }
+.answer-sources summary, .answer-detail summary { cursor:pointer; color:var(--muted); font-size:12px; padding:6px 0; }
+.answer-sources[open] summary { margin-bottom:6px; }
+.answer-detail .answer-limits { margin:0; border:0; }
+.composer-mode { display:flex; gap:12px; justify-content:space-between; align-items:center; color:var(--muted); font-size:12px; }
+.composer-mode button { min-height:30px; color:var(--accent); }
+.question-area [hidden] { display:none; }
+#assistant-sheet { padding:0; color:var(--ink); background:var(--paper); border:1px solid var(--line); }
+#assistant-sheet:not([open]) { display:none; }
+
+@media (max-width:900px) {
+  .app-shell[data-view="reader"] .reader-layout:not([data-compare="true"]) { grid-template-columns:minmax(0,1fr); }
+  .app-shell[data-view="reader"] .assistant-resizer { display:none; }
+  #assistant-sheet[open] {
+    position:fixed; top:auto; left:0; right:0; bottom:0; margin:0 auto;
+    width:min(600px,100%); max-width:100%; height:min(75dvh,640px,var(--visible-height,100dvh));
+    max-height:var(--visible-height,100dvh); border-radius:14px 14px 0 0;
+    box-shadow:0 -8px 32px #0002; overflow:hidden;
+  }
+  #assistant-sheet::backdrop { background:#14141555; }
+  #assistant-sheet .assistant-panel { display:flex; flex-direction:column; width:100%; height:100%; min-height:0; max-height:none; margin:0; padding:0; overflow:hidden; border:0; border-radius:0; }
+  #assistant-sheet .assistant-header { flex:none; min-height:42px; }
+  #assistant-sheet .assistant-body { min-height:0; max-height:none; flex:1; overflow:auto; overscroll-behavior:contain; }
+  #assistant-sheet #sheet-close { display:inline-flex; order:1; }
+  #assistant-sheet [data-action="widen-assistant"] { display:none; }
+  #assistant-sheet .question-area { flex:none; max-height:48%; overflow:auto; padding:8px 14px max(10px,env(safe-area-inset-bottom)); }
+  #assistant-sheet textarea { font-size:16px; }
+}
+@media (max-width:550px) {
+  #library-view.single-document .resume-reading { grid-template-columns:84px minmax(0,1fr); gap:16px; padding-right:24px; }
+  .single-document .resume-thumbnail .document-cover { padding:8px 5px; }
+}

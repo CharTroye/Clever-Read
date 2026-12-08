@@ -124,11 +124,33 @@ export function validateModelResult(raw, contexts) {
   };
 }
 
+export function recordTitle(record) {
+  return record.question?.trim() || record.result.title;
+}
+
+export function searchTextBlocks(blocks, query, limit = 50) {
+  const needle = query.trim().toLowerCase();
+  const contexts = [];
+  let totalMatches = 0;
+  if (needle) {
+    for (const block of blocks) {
+      if (block.unreadable || block.heading) continue;
+      const at = block.text.toLowerCase().indexOf(needle);
+      if (at < 0) continue;
+      totalMatches++;
+      if (contexts.length < limit) {
+        contexts.push({ ...block, text: block.text.slice(Math.max(0, at - 100), at + needle.length + 260) });
+      }
+    }
+  }
+  return { contexts, totalMatches };
+}
+
 export function exportMarkdown(records, documents) {
   const titles = new Map(documents.map(d => [d.id, d.title]));
   return '# Clever Read 阅读记录\n\n' + records.map(r => {
     const result = r.result;
     const sources = r.contexts.filter(c => result.sources.includes(c.id));
-    return `## ${result.title}\n\n文档：${titles.get(r.docId) || r.docTitle || '已移除文档'}\n\n选区：\n> ${r.selected.text.replace(/\n/g, '\n> ')}\n\n问题：${r.question || '解释选区'}\n\n${result.summary}\n\n${result.context}\n\n${result.background ? `### 知识补充（通用知识）\n\n${result.background}\n\n` : ''}${result.logic.map(v => '- ' + v).join('\n')}${result.limitations ? `\n\n说明：${result.limitations}` : ''}\n\n来源：${result.mode === 'model' ? '模型回答' : result.localKind === 'context' ? '原文对照，未调用模型' : '内置词典，未调用模型'}\n\n${sources.length ? '原文定位：\n\n' : ''}${sources.map(c => `> ${c.text}\n\n${c.page ? '第 ' + c.page + ' 页' : c.section} · ${c.id}`).join('\n\n')}\n\n---\n`;
+    return `## ${recordTitle(r)}\n\n文档：${titles.get(r.docId) || r.docTitle || '已移除文档'}\n\n选区：\n> ${r.selected.text.replace(/\n/g, '\n> ')}\n\n问题：${r.question || '解释选区'}\n\n${result.summary}\n\n${result.context}\n\n${result.background ? `### 知识补充（通用知识）\n\n${result.background}\n\n` : ''}${result.logic.map(v => '- ' + v).join('\n')}${result.limitations ? `\n\n说明：${result.limitations}` : ''}\n\n来源：${result.mode === 'model' ? '模型回答' : ['context', 'search'].includes(result.localKind) ? '原文对照，未调用模型' : '内置词典，未调用模型'}\n\n${sources.length ? '原文定位：\n\n' : ''}${sources.map(c => `> ${c.text}\n\n${c.page ? '第 ' + c.page + ' 页' : c.section} · ${c.id}`).join('\n\n')}\n\n---\n`;
   }).join('\n');
 }
