@@ -1,3 +1,5 @@
+import { pdfCharacters } from './pdf-flow.mjs';
+
 export const highlightColors = ['yellow', 'green', 'blue', 'pink', 'purple'];
 export const highlightColor = value => highlightColors.includes(value) ? value : 'yellow';
 export function recolorMarks(marks, ids, color) {
@@ -28,7 +30,7 @@ export function locateTextAnchor(text, anchor) {
   for (let i = 0; i < text.length; i++) if (!/\s/.test(text[i])) { compact.push(text[i]); map.push(i); }
   const value = needle.replace(/\s/g, '');
   if (!value) return null;
-  const match = find(compact.join(''), value, (anchor.prefix || '').replace(/\s/g, ''), (anchor.suffix || '').replace(/\s/g, ''));
+  const match = find(pdfCharacters(compact.join('')), pdfCharacters(value), pdfCharacters(anchor.prefix || '').replace(/\s/g, ''), pdfCharacters(anchor.suffix || '').replace(/\s/g, ''));
   return match ? { start: map[match.start], end: map[match.end - 1] + 1 } : null;
 }
 
@@ -68,9 +70,10 @@ export class TextHighlights {
   schedule() { if (!this.frame) this.frame = requestAnimationFrame(() => { this.frame = 0; this.paint(); }); }
   roots() {
     const doc = this.getDocument();
+    const pages = new Map(doc?.blocks.map(block => [block.id, block.page]));
     return [...this.root.querySelectorAll('.document-paragraph[data-block], .pdf-page > .textLayer')].filter(element => element.style.visibility !== 'hidden').map(element => {
-      const blockId = element.dataset.block, block = blockId && doc?.blocks.find(block => block.id === blockId);
-      return { element, kind: blockId ? 'block' : 'pdf', blockId, page: block?.page || Number(element.closest('.pdf-page')?.dataset.page) || null };
+      const blockId = element.dataset.block;
+      return { element, kind: blockId ? 'block' : 'pdf', blockId, page: pages.get(blockId) || Number(element.closest('.pdf-page')?.dataset.page) || null };
     });
   }
   capture(range) {
@@ -112,7 +115,11 @@ export class TextHighlights {
     const marks = this.states.get(this.getDocument()?.id)?.marks || [], roots = this.roots();
     for (const source of roots) source.element.classList.remove('has-text-highlights');
     for (const mark of marks) for (const anchor of mark.anchors) {
-      const candidates = roots.filter(source => source.kind === anchor.kind ? source.kind === 'block' ? source.blockId === anchor.blockId : source.page === anchor.page : anchor.page && source.page === anchor.page);
+      let candidates = roots.filter(source => source.kind === anchor.kind ? source.kind === 'block' ? source.blockId === anchor.blockId : source.page === anchor.page : anchor.page && source.page === anchor.page);
+      if (!candidates.length && anchor.kind === 'block' && anchor.page && /^pdf-(?:flow-)?\d+-/.test(anchor.blockId)) {
+        const matches = roots.filter(source => source.page === anchor.page && locateTextAnchor(source.element.textContent, anchor));
+        if (matches.length === 1) candidates = matches;
+      }
       for (const source of candidates) {
         const offset = locateTextAnchor(source.element.textContent, anchor);
         if (!offset) continue;

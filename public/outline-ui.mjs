@@ -68,7 +68,12 @@ export class OutlineSidebar {
     const build = entry => {
       const button = document.createElement('button'); button.type = 'button';
       button.className = 'chapter-link'; button.dataset.chapterPage = entry.page; button.dataset.chapterId = entry.id;
-      const title = document.createElement('span'); title.textContent = entry.title;
+      const numbered = /^(\d{1,2}(?:\.\d{1,2})?)\s+(.+)$/u.exec(entry.title);
+      if (numbered) {
+        const number = document.createElement('b'); number.textContent = numbered[1];
+        button.append(number);
+      }
+      const title = document.createElement('span'); title.textContent = numbered?.[2] || entry.title;
       const page = document.createElement('small'); page.textContent = entry.page;
       button.title = `${entry.title} · PDF 第 ${entry.page} 页`; button.append(title, page); return button;
     };

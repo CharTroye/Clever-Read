@@ -11,7 +11,7 @@
 .resume-thumbnail .document-cover .cover-title { font-size:clamp(13px,1.15vw,17px); line-height:1.18; letter-spacing:-.025em; text-wrap:balance; }
 .single-document .resume-thumbnail .cover-title { font-size:clamp(12px,1.02vw,15px); }
 #document-content.document-content:not(.pdf-pages):not(.ppt-slides) > :is(.reading-block,.document-section,h1,.document-kicker,.document-byline,.document-subtitle,.pdf-warning) {
-  max-width:calc(var(--body-size,18px) * 38); margin-inline:auto;
+  max-width:var(--flow-text-measure,calc(var(--body-size,18px) * 38)); margin-inline:auto;
 }
 :root[data-theme="graphite"] #document-content.document-content {
   color-scheme:dark; color:var(--reading-ink,var(--ink)); background:var(--reading-paper,var(--paper)); border-color:var(--reading-edge,var(--line));

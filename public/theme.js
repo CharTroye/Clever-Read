@@ -3,7 +3,8 @@
   let theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'graphite' : 'gray';
   let style = 'swiss', motion = true;
   try {
-    const session = new URLSearchParams(location.search).get('test-session')?.replace(/[^a-z0-9-]/gi, '').slice(0, 40);
+    const query = new URLSearchParams(location.search);
+    const session = query.get('preview') === 'pdf-reflow' ? 'reflow-preview' : query.get('test-session')?.replace(/[^a-z0-9-]/gi, '').slice(0, 40);
     const prefix = session ? `clever-qa-${session}` : 'clever';
     const stored = localStorage.getItem(prefix + '-settings');
     const saved = JSON.parse(stored || '{}');

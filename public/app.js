@@ -1,6 +1,6 @@
 import { normalizeText, selectionAt, retrieveContext, searchTextBlocks, recordTitle, exportMarkdown, splitParagraphs, normalizeEndpoint, normalizeModelName } from './core.mjs';
 import { sampleDocument, glossary, findTerm, localExplanation } from './sample.mjs';
-import { loadPdf, pdfLibrary, joinedPdfWord, importPdf, importDocx } from './documents.mjs';
+import { loadPdf, pdfLibrary, joinedPdfWord, pdfReflowSize, PDF_FLOW_VERSION, articleBlocks, importPdf, importDocx } from './documents.mjs';
 import { SlideReader } from './slides.mjs';
 import { initWorkspaceLayout } from './layout.mjs';
 import { readPresentationStream } from './presentation-stream.mjs';
@@ -19,6 +19,7 @@ import { validateImportFile } from './outline.mjs';
 import { OutlineSidebar } from './outline-ui.mjs';
 import { pageLayout, spreadStart, spreadPages, adjacentPdfPage, spreadReadingPage, facingPageGeometry, fitPageInside } from './pdf-layout.mjs';
 import { captureReadingMotion, finishReadingMotion } from './reading-motion.mjs';
+import { resolvePdfSelection } from './pdf-flow.mjs';
 import { TextHighlights } from './text-highlights.mjs';
 
 const $ = selector => document.querySelector(selector);
@@ -149,6 +150,7 @@ let view = 'library';
 let panel = 'explain';
 let selectMode = 'word';
 let pdfMode = 'reflow';
+let originalPages = new Set();
 let fontSize = 18;
 let pdfZoom = 1;
 let pdfPageLayout = 'single';
@@ -157,6 +159,8 @@ let pendingReadingMovement = null;
 let livePdf = null;
 let renderedPageWidth = 0;
 let pageObserver = null;
+let reflowResizeObserver = null;
+let reflowResizeTimer;
 let renderingGeneration = 0;
 let requestController = null;
 let requestPending = false;
@@ -197,7 +201,9 @@ let featuredDocumentId = null;
 const readerSessions = new Map();
 const answerCache = new Map();
 let cacheWrites = 0;
-const qaSession = new URLSearchParams(location.search).get('test-session')?.replace(/[^a-z0-9-]/gi, '').slice(0, 40);
+const query = new URLSearchParams(location.search);
+const reflowPreview = query.get('preview') === 'pdf-reflow';
+const qaSession = reflowPreview ? 'reflow-preview' : query.get('test-session')?.replace(/[^a-z0-9-]/gi, '').slice(0, 40);
 const storagePrefix = qaSession ? `clever-qa-${qaSession}` : 'clever';
 const defaults = { enabled: false, endpoint: '', model: '', profileId: '', vision: false, depth: '入门', fontSize: 18, lineHeight: 1.85, clickAssist: true, resumeOnLaunch: false, theme: document.documentElement.dataset.theme || 'gray' };
 let hadPreferences = false;
@@ -319,7 +325,7 @@ function applyTheme(theme = settings.theme, style = settings.style, motion = set
 function coverHtml(doc) {
   const cover = documentCover(doc);
   const excerpt = doc.blocks?.find(block => !block.unreadable && block.text)?.text?.slice(0, 280) || '';
-  return `<span class="document-cover cover-${cover.variant}"><span class="cover-format">${escape(cover.format)}</span><strong class="cover-title">${escape(cover.title)}</strong><span class="cover-excerpt">${escape(excerpt)}</span><span class="cover-art" aria-hidden="true"><i></i><i></i><i></i></span><span class="cover-imprint">CLEVER READ / ${String(cover.variant + 1).padStart(2, '0')}</span></span>`;
+  return `<span class="document-cover cover-${cover.variant}" data-cover-type="${escape(doc.type)}"><span class="cover-format">${escape(cover.format)}</span><strong class="cover-title">${titleMarkup(cover.title)}</strong><span class="cover-excerpt">${escape(excerpt)}</span><span class="cover-art" aria-hidden="true"><i></i><i></i><i></i></span><span class="cover-imprint">CLEVER READ</span></span>`;
 }
 
 function renderFeatured(filtered, direction = 0) {
@@ -332,7 +338,11 @@ function renderFeatured(filtered, direction = 0) {
   $('#resume-document').dataset.document = featured.id;
   $('.resume-cover-button').dataset.document = featured.id;
   $('.resume-cover-button').setAttribute('aria-label', '阅读 ' + featured.title);
-  $('#resume-title').textContent = featured.title;
+  $('#resume-title').innerHTML = featured.id === sampleDocument.id
+    ? 'Understanding <em>Attention</em>' : titleMarkup(featured.title);
+  $('#resume-subtitle').textContent = featured.subtitle || '';
+  $('#resume-subtitle').hidden = !featured.subtitle;
+  $('#resume-title').setAttribute('aria-label', featured.title);
   $('.resume-label').textContent = documentMeta(featured);
   const anchor = featured.blocks?.find(b => b.id === featured.readingState?.position?.blockId);
   $('#resume-position').textContent = (featured.lastOpenedAt ? '上次读到 · ' : '') + [anchor?.section, readingPosition(featured)].filter(Boolean).join(' · ');
@@ -403,23 +413,45 @@ function persistLibrary() { try { localStorage.setItem(storagePrefix + '-library
 function readingPositionSnapshot() {
   if (readingTools?.focus?.position) return structuredClone(readingTools.focus.position);
   const scroll = $('#reading-scroll'), top = scroll.getBoundingClientRect().top;
-  const selector = isPresentation() ? '.ppt-slide' : pdfMode === 'original' ? '.pdf-page' : '[data-block]';
-  const elements = $$(selector); let anchor = elements[0];
+  const selector = isPresentation() ? '.ppt-slide' : pdfMode === 'original' ? '.pdf-page' : '#document-content [data-block], #document-content .pdf-page, #document-content .flow-art, #document-content .flow-page-source';
+  const elements = $$(selector).filter(el => el.getClientRects().length); let anchor = elements[0];
   for (const element of elements) { if (element.getBoundingClientRect().top <= top + 48) anchor = element; else break; }
   if (active?.type === 'pdf' && pdfMode === 'original' && currentPdfLayout().mode === 'double' && anchor) {
     const page = spreadReadingPage(Number(anchor.dataset.page), visiblePdfPage, active.pages);
     anchor = elements.find(element => Number(element.dataset.page) === page) || anchor;
   }
   const page = anchor?.dataset.page || (active?.type === 'pdf' ? anchor?.closest('[data-page]')?.dataset.page : null);
-  const rect = anchor?.getBoundingClientRect();
-  return { scrollTop: scroll.scrollTop, scrollLeft: scroll.scrollLeft, ...(scroll.scrollTop > 0 && anchor ? { position: { ...(page ? { page: Number(page) } : {}), ...(anchor.dataset.block ? { blockId: anchor.dataset.block } : {}), offset: top - rect.top, ...(active?.type === 'pdf' && pdfMode === 'original' && rect.height ? { offsetRatio: (top - rect.top) / rect.height } : {}) } } : {}) };
+  const saved = { scrollTop: scroll.scrollTop, scrollLeft: scroll.scrollLeft };
+  if (!anchor || scroll.scrollTop <= 0) return saved;
+  const rect = anchor.getBoundingClientRect();
+  const position = { offset: top - rect.top };
+  if (page) position.page = Number(page);
+  if (anchor.dataset.block) {
+    position.blockId = anchor.dataset.block;
+    if (rect.top <= top && rect.bottom > top) {
+      const sentence = [...anchor.querySelectorAll('[data-sentence]')].find(el => el.getBoundingClientRect().bottom > top);
+      if (sentence) {
+        position.sentenceId = sentence.dataset.sentence;
+        position.sentenceOffset = top - sentence.getBoundingClientRect().top;
+      }
+    }
+  }
+  if (anchor.classList.contains('flow-art')) position.figurePart = Number(anchor.dataset.part);
+  if (rect.height && anchor.matches('.pdf-page,.flow-art')) position.offsetRatio = position.offset / rect.height;
+  return { ...saved, position };
 }
 function restoreReadingPosition(saved) {
   if (!saved || view !== 'reader') return;
   restoringPosition = true;
-  const element = saved.position?.blockId && !isPresentation() && pdfMode !== 'original' ? $$('[data-block]').find(el => el.dataset.block === saved.position.blockId) : saved.position?.page ? $(`#document-content ${isPresentation() ? '.ppt-slide' : pdfMode === 'original' ? '.pdf-page' : '[data-page]'}[data-page="${Number(saved.position.page)}"]`) : null;
+  const block = saved.position?.blockId && !isPresentation() && pdfMode !== 'original' && $$('[data-block]').find(el => el.dataset.block === saved.position.blockId);
+  const figure = Number.isInteger(saved.position?.figurePart) && $(`#document-content .flow-art[data-page="${Number(saved.position.page)}"][data-part="${saved.position.figurePart}"]`);
+  const sentence = block && saved.position.sentenceId && [...block.querySelectorAll('[data-sentence]')].find(el => el.dataset.sentence === saved.position.sentenceId);
+  const sheet = Number.isFinite(saved.position?.offsetRatio) && $(`#document-content .pdf-page[data-page="${Number(saved.position.page)}"]`);
+  const element = sentence || block || figure || sheet || (saved.position?.page ? $(`#document-content [data-page="${Number(saved.position.page)}"]`) : null);
   const scroll = $('#reading-scroll');
-  const offset = element && pdfMode === 'original' && Number.isFinite(saved.position?.offsetRatio) ? saved.position.offsetRatio * element.getBoundingClientRect().height : saved.position?.offset || 0;
+  let offset = saved.position?.offset || 0;
+  if (sentence && Number.isFinite(saved.position.sentenceOffset)) offset = saved.position.sentenceOffset;
+  else if (element?.matches('.pdf-page,.flow-art') && Number.isFinite(saved.position?.offsetRatio)) offset = saved.position.offsetRatio * element.getBoundingClientRect().height;
   scroll.scrollTop = element ? scroll.scrollTop + element.getBoundingClientRect().top - scroll.getBoundingClientRect().top + offset : saved.scrollTop || 0;
   scroll.scrollLeft = saved.scrollLeft || 0; updateProgress();
   requestAnimationFrame(() => { restoringPosition = false; });
@@ -429,7 +461,7 @@ function rememberReader(persist = true) {
   const position = readingPositionSnapshot(), selected = selection ? { ...selection } : null;
   if (selected) delete selected.image;
   const max = $('#reading-scroll').scrollHeight - $('#reading-scroll').clientHeight;
-  active.readingState = { id: active.id, lastOpenedAt: active.lastOpenedAt, ...position, progress: max > 0 ? Math.max(0, Math.min(1, position.scrollTop / max)) : 1, selected, quotes: readingTools?.snapshot() || [], recordId: currentRecord?.id, pdfMode, pdfZoom, pdfPageLayout, pdfSpreadFit, slideMode, slideZoom, selectMode, focused: workspaceLayout?.getState().focused || false, draft: $('#question').value };
+  active.readingState = { id: active.id, lastOpenedAt: active.lastOpenedAt, ...position, progress: max > 0 ? Math.max(0, Math.min(1, position.scrollTop / max)) : 1, selected, quotes: readingTools?.snapshot() || [], recordId: currentRecord?.id, pdfMode, pdfZoom, pdfPageLayout, pdfSpreadFit, originalPages: [...originalPages], slideMode, slideZoom, selectMode, focused: workspaceLayout?.getState().focused || false, draft: $('#question').value };
   readerSessions.set(active.id, { selection, currentRecord, history: [...history], panel, previewExpanded, assistantScroll: $('#assistant-body').scrollTop });
   if (persist) storage('readingStates', 'put', active.readingState).catch(() => toast('阅读位置未能保存，请检查浏览器存储空间。'));
 }
@@ -489,12 +521,17 @@ function chapterLabel(name) {
   return `<span class="chapter-number">${numbered[1]}</span>${numbered[2]}<span>${escape(numbered[3])}</span>`;
 }
 
+function titleMarkup(title) {
+  const parts = /^(.{2,16})：(.{5,})$/u.exec(title);
+  return parts && hanCharacter.test(title)
+    ? escape(parts[1]) + '<span class="title-divider">：</span><span class="title-subtitle">' + escape(parts[2]) + '</span>'
+    : escape(title);
+}
+
 function readingTitle(doc) {
   if (doc.id === sampleDocument.id) return '<h1>Understanding <em>Attention</em></h1>';
   if (!hanCharacter.test(doc.title)) return `<h1>${escape(doc.title)}</h1>`;
-  const parts = /^(.{2,16}：)(.{5,})$/u.exec(doc.title);
-  const title = parts ? escape(parts[1]) + `<span class="title-subtitle">${escape(parts[2])}</span>` : escape(doc.title);
-  return `<h1 data-script="han">${title}</h1>`;
+  return `<h1 data-script="han">${titleMarkup(doc.title)}</h1>`;
 }
 
 function readingSentences(block) {
@@ -511,19 +548,75 @@ function readingSentences(block) {
   }).join('');
 }
 
+function readingBlockHtml(block, role = '') {
+  const tag = role === 'title' ? 'h2' : role === 'heading' ? 'h3' : 'p';
+  const han = hanCharacter.test(block.text);
+  const longTitle = role === 'title' && block.text.length > (han ? 22 : 48);
+  const prose = active.type === 'txt' && /^[“「『\p{Script=Han}]/u.test(block.text) && block.text.length > 42 &&
+    !/^第[一二三四五六七八九十百零〇\d]+[章节部篇]/u.test(block.text) && /[。！？][”’」』]?$/.test(block.text);
+  const classes = ['document-paragraph', longTitle && 'long-title', prose && 'prose-indent'].filter(Boolean).join(' ');
+  const pageAttribute = block.page ? ` data-page="${Number(block.page)}"` : '';
+  return block.unreadable ? `<p class="pdf-warning"${pageAttribute}>${escape(block.text)}</p>` : `<section class="reading-block${role ? ` flow-${role}` : ''}"${pageAttribute}><div class="block-tools"><button type="button" data-reading-action="focus" data-block-id="${escape(block.id)}" aria-label="聚焦 ${escape(block.section)} 的段落" title="聚焦段落">${icon('focus')}</button><button type="button" data-reading-action="quote" data-block-id="${escape(block.id)}" aria-label="引用 ${escape(block.section)} 的段落" title="加入引用">${icon('copy')}</button></div><${tag} class="${classes}"${han ? ' data-script="han"' : ''} data-block="${escape(block.id)}" data-section="${escape(block.section)}">${readingSentences(block)}</${tag}></section>`;
+}
+
+function articleHtml(size, page, blockMap) {
+  const link = `<div class="flow-page-source" data-page="${page}"><span>第 ${page} 页</span><button type="button" data-keep-page="${page}" title="只保留这一页的原始排版">本页保留原版</button><button type="button" data-original-page="${page}">查看原页 ↗</button></div>`;
+  const getBlock = i => blockMap.get(`pdf-article-${page}-${i}`);
+  return link + size.parts.map((part, i) => {
+    const block = getBlock(i);
+    if (part.kind === 'rule') return '<hr class="flow-rule">';
+    if (part.kind === 'caption' && size.parts[i - 1]?.kind === 'figure') return '';
+    if (part.kind !== 'figure') return block ? readingBlockHtml(block, part.kind) : '';
+    const [x, y, right, bottom] = part.box, width = right - x, height = bottom - y;
+    const label = block ? `<details class="flow-legend"><summary>图中文字</summary>${readingBlockHtml(block, 'caption')}</details>` : '';
+    const caption = size.parts[i + 1]?.kind === 'caption' && getBlock(i + 1) ? readingBlockHtml(getBlock(i + 1), 'caption') : '';
+    const legend = label || caption ? `<figcaption>${label}${caption}</figcaption>` : '';
+    return `<figure class="flow-figure"><div class="flow-art" data-page="${page}" data-part="${i}" role="img" aria-label="第 ${page} 页原图" style="aspect-ratio:${width}/${height};max-width:${Math.ceil(width * 1.8)}px"></div>${legend}</figure>`;
+  }).join('');
+}
+
 function renderText() {
   let lastSection = null;
   let body = '';
   const sections = [];
+  const preservedPages = new Set(), blockMap = new Map();
+  const transcripts = new Map();
+  if (active.type === 'pdf') for (const block of active.blocks) {
+    blockMap.set(block.id, block);
+    if (!block.unreadable && (originalPages.has(block.page) || active.pageSizes?.[block.page - 1]?.reflow === 'original')) {
+      if (!transcripts.has(block.page)) transcripts.set(block.page, []);
+      transcripts.get(block.page).push(block);
+    }
+  }
   for (const block of active.blocks) {
+    const size = active.type === 'pdf' && active.pageSizes?.[block.page - 1];
+    if (size?.reflow === 'article' && !originalPages.has(block.page)) {
+      if (!preservedPages.has(block.page)) {
+        preservedPages.add(block.page);
+        body += articleHtml(size, block.page, blockMap);
+      }
+      continue;
+    }
+    if (size?.reflow === 'original' || size && originalPages.has(block.page)) {
+      if (!preservedPages.has(block.page)) {
+        preservedPages.add(block.page);
+        const page = Number(block.page);
+        const text = transcripts.get(page);
+        const transcript = text ? `<details class="flow-legend"><summary>选取本页文字</summary>${text.map(b => readingBlockHtml(b)).join('')}</details>` : '';
+        const restore = size.reflow === 'article' ? `<button type="button" data-keep-page="${page}">恢复本页流式</button>` : '';
+        body += `<figure class="reflow-sheet"><figcaption data-page="${page}"><span>第 ${page} 页 · 原页排版</span>${restore}<button type="button" data-original-page="${page}">查看原页 <span aria-hidden="true">↗</span></button></figcaption><div class="pdf-page" data-page="${page}" style="aspect-ratio:${Number(size.width)} / ${Number(size.height)}"><div class="pdf-placeholder">第 ${page} 页</div></div>${transcript}</figure>`;
+      }
+      continue;
+    }
     if (block.section !== lastSection) {
       sections.push(block.section);
-      body += `<h2 class="document-section">${chapterLabel(block.section)}</h2>`;
+      if (!(block.section === '正文' && !block.heading && ['txt', 'md'].includes(active.type))) {
+        body += `<h2 class="document-section">${chapterLabel(block.section)}</h2>`;
+      }
       lastSection = block.section;
     }
     if (block.heading) continue;
-    const pageAttribute = block.page ? ` data-page="${Number(block.page)}"` : '';
-    body += block.unreadable ? `<p class="pdf-warning"${pageAttribute}>${escape(block.text)}</p>` : `<section class="reading-block"${pageAttribute}><div class="block-tools"><button type="button" data-reading-action="focus" data-block-id="${escape(block.id)}" aria-label="聚焦 ${escape(block.section)} 的段落" title="聚焦段落">${icon('focus')}</button><button type="button" data-reading-action="quote" data-block-id="${escape(block.id)}" aria-label="引用 ${escape(block.section)} 的段落" title="加入引用">${icon('copy')}</button></div><p class="document-paragraph"${hanCharacter.test(block.text) ? ' data-script="han"' : ''} data-block="${escape(block.id)}" data-section="${escape(block.section)}">${readingSentences(block)}</p></section>`;
+    body += readingBlockHtml(block);
   }
   const hasChapters = sections.length > 1 && active.type !== 'pdf';
   $('.folio-outline').hidden = !hasChapters;
@@ -533,8 +626,84 @@ function renderText() {
   const chars = active.blocks.reduce((n, b) => n + b.text.length, 0);
   const minutes = Math.max(1, Math.ceil(chars / 950));
   $('#document-content').className = 'document-content';
-  $('#document-content').innerHTML = `<div class="document-kicker"><span class="doc-type-pill">${active.type === 'sample' ? '教学示例' : escape(active.type.toUpperCase())}</span><span>在原文里理解与提问</span></div>${readingTitle(active)}${active.subtitle ? `<p class="document-subtitle">${escape(active.subtitle)}</p>` : ''}<div class="document-byline"><span>${icon('file')}${escape(active.author || (active.type === 'docx' ? 'Word 正文 · 流式阅读' : '本地文档'))}</span><span>${icon('clock')}约 ${minutes} 分钟</span>${active.pages ? `<span>${active.pages} 页</span>` : ''}</div><div class="reading-hint">${icon('sparkles')}点击词语查看解释，或选中一句话对原文提问。</div>${active.type === 'pdf' ? '<div class="pdf-warning">流式阅读可能改变双栏与公式顺序，可切换“原版”核对排版。</div>' : ''}${body}`;
+  $('#document-content').innerHTML = `<div class="document-kicker"><span class="doc-type-pill">${active.type === 'sample' ? '教学示例' : escape(active.type.toUpperCase())}</span><span>在原文里理解与提问</span></div>${readingTitle(active)}${active.subtitle ? `<p class="document-subtitle">${escape(active.subtitle)}</p>` : ''}<div class="document-byline"><span>${icon('file')}${escape(active.author || (active.type === 'docx' ? 'Word 正文 · 流式阅读' : '本地文档'))}</span><span>${icon('clock')}约 ${minutes} 分钟</span>${active.pages ? `<span>${active.pages} 页</span>` : ''}</div><div class="reading-hint">${icon('sparkles')}点击词语查看解释，或选中一句话对原文提问。</div>${body}`;
   updateChapterMarker();
+  $('#document-content').dataset.format = active.type;
+  // Keep a long filename out of the way when the first page has its own title.
+  const opening = active.type === 'pdf' && !originalPages.has(1) && active.pageSizes?.[0]?.parts;
+  $('#document-content').classList.toggle('has-page-title', !!opening &&
+    ['title', 'heading'].includes(opening.find(p => !['folio', 'caption', 'rule'].includes(p.kind))?.kind));
+}
+
+async function renderReflow() {
+  if (active.type !== 'pdf' || !active.blob) { renderText(); return; }
+  const doc = active, generation = renderingGeneration;
+  const current = () => generation === renderingGeneration && doc === active && pdfMode === 'reflow';
+  const content = $('#document-content');
+  content.className = 'document-content';
+  content.textContent = '正在打开 PDF…';
+  const inspected = doc.pageSizes?.length === doc.pages && doc.pageSizes.every(size => size?.flowVersion === PDF_FLOW_VERSION);
+  if (inspected && !originalPages.size && doc.pageSizes.every(size => size.reflow === 'article' && !size.parts.some(p => p.kind === 'figure'))) {
+    renderText(); return;
+  }
+  const pdf = await loadPdf(doc.blob);
+  if (!current()) { await pdf.destroy(); return; }
+  livePdf = pdf;
+  if (!inspected) {
+    const sizes = [], migratedBlocks = [];
+    const byPage = new Map();
+    for (const block of doc.blocks) {
+      if (!byPage.has(block.page)) byPage.set(block.page, []);
+      byPage.get(block.page).push(block);
+    }
+    for (let number = 1; number <= pdf.numPages; number++) {
+      if (!current()) return;
+      let size = doc.pageSizes?.[number - 1];
+      if (size?.flowVersion !== PDF_FLOW_VERSION) {
+        content.textContent = `正在识别图文排版 · ${number} / ${pdf.numPages}`;
+        const page = await pdf.getPage(number);
+        size = await pdfReflowSize(page);
+        if (!current()) return;
+        page.cleanup();
+      }
+      sizes.push(size);
+      migratedBlocks.push(...(size.reflow === 'article' ? articleBlocks(size, number) : byPage.get(number) || []));
+    }
+    if (!current()) return;
+    doc.pageSizes = sizes;
+    doc.blocks = migratedBlocks;
+    // Read and update in one transaction so a concurrent edit or removal is respected.
+    const store = db.transaction('documents', 'readwrite').objectStore('documents');
+    const read = store.get(doc.id);
+    read.onsuccess = () => { if (read.result) store.put({ ...read.result, pageSizes: sizes, blocks: migratedBlocks }); };
+  }
+  renderText();
+  if (content.querySelector('.reflow-sheet, .flow-art')) observePdfPages(pdf, generation, true);
+}
+
+async function togglePageLayout(page) {
+  if (active?.type !== 'pdf' || pdfMode !== 'reflow' || active.pageSizes[page - 1]?.reflow !== 'article') return;
+  readingTools?.restoreFocus();
+  closeTermPeek();
+  const doc = active, generation = renderingGeneration;
+  if (!livePdf) {
+    const pdf = await loadPdf(doc.blob);
+    if (doc !== active || generation !== renderingGeneration || livePdf) { await pdf.destroy(); return; }
+    livePdf = pdf;
+  }
+  if (originalPages.has(page)) originalPages.delete(page); else originalPages.add(page);
+  selectionRange = null;
+  globalThis.CSS?.highlights?.delete('read-selection');
+  $('#selection-tools').classList.add('hidden');
+  reflowResizeObserver?.disconnect();
+  clearTimeout(reflowResizeTimer);
+  renderText();
+  readingTools?.renderQuotes();
+  renderAssistant();
+  observePdfPages(livePdf, ++renderingGeneration, true);
+  await jumpToPdfPage(page);
+  $(`[data-keep-page="${page}"]`)?.focus({ preventScroll: true });
+  rememberReader();
 }
 
 async function teardownPdf() {
@@ -542,6 +711,7 @@ async function teardownPdf() {
   renderingGeneration++;
   pageObserver?.disconnect();
   pageObserver = null;
+  reflowResizeObserver?.disconnect(); reflowResizeObserver = null; clearTimeout(reflowResizeTimer);
   const oldPdf = livePdf;
   livePdf = null;
   if (oldPdf) await oldPdf.destroy();
@@ -629,6 +799,7 @@ async function renderOriginalPdf({ reuse = false } = {}) {
   if (docId !== active.id || pdfMode !== 'original' || generation !== renderingGeneration) { if (!reused) await loaded.destroy(); return; }
   livePdf = loaded;
   const first = await loaded.getPage(1);
+  if (generation !== renderingGeneration) return;
   const firstViewport = first.getViewport({ scale: 1 });
   const readingStyle = getComputedStyle($('#reading-scroll'));
   const available = Math.max(200, $('#reading-scroll').clientWidth - parseFloat(readingStyle.paddingLeft) - parseFloat(readingStyle.paddingRight));
@@ -649,16 +820,19 @@ async function renderOriginalPdf({ reuse = false } = {}) {
   observePdfPages(loaded, generation);
 }
 
-function observePdfPages(loaded = livePdf, generation = renderingGeneration) {
+function observePdfPages(loaded = livePdf, generation = renderingGeneration, reflow = false) {
   pageObserver?.disconnect();
   const visible = new Set(), queued = new Set(); let rendering = 0;
+  const widthChanged = element => reflow && element.clientWidth > 0 && element.dataset.rendered && Math.abs(element.clientWidth - pdfRenderSizes.get(element).width) > 1;
   const drain = () => {
-    if (generation !== renderingGeneration) return;
+    if (generation !== renderingGeneration || view !== 'reader') return;
     while (rendering < 2 && queued.size) {
       const element = queued.values().next().value; queued.delete(element);
-      if (!visible.has(element) || element.dataset.rendered) continue;
+      if (!visible.has(element) || !element.clientWidth || element.dataset.rendering || (element.dataset.rendered && !widthChanged(element))) continue;
       rendering++;
-      renderPdfPage(element, loaded, generation).catch(error => {
+      renderPdfPage(element, loaded, generation, !!element.dataset.rendered).then(() => {
+        if (visible.has(element) && widthChanged(element)) queued.add(element);
+      }).catch(error => {
         if (generation === renderingGeneration) toast('PDF 页面渲染失败：' + error.message);
       }).finally(() => { rendering--; drain(); });
     }
@@ -670,12 +844,37 @@ function observePdfPages(loaded = livePdf, generation = renderingGeneration) {
     }
     drain();
   }, { root: $('#reading-scroll'), rootMargin: '700px 0px' });
-  $$('.pdf-page').forEach(page => pageObserver.observe(page));
+  $$('#document-content .pdf-page, #document-content .flow-art').forEach(page => pageObserver.observe(page));
+  if (reflow) {
+    reflowResizeObserver = new ResizeObserver(() => {
+      clearTimeout(reflowResizeTimer);
+      reflowResizeTimer = setTimeout(() => { for (const page of visible) queued.add(page); drain(); }, 100);
+    });
+    reflowResizeObserver.observe($('#document-content'));
+  }
 }
 
 const pdfRenderSizes = new WeakMap();
 const joinedPdfSpans = new WeakSet();
 let pdfPaneMotion = null;
+function markPdfRendered(element, total) {
+  element.dataset.rendered = 'true';
+  // Keep a bounded number of canvases instead of accumulating the whole textbook.
+  const rendered = $$('#document-content .pdf-page[data-rendered], #document-content .flow-art[data-rendered]');
+  if (rendered.length > 8) {
+    const bounds = $('#reading-scroll').getBoundingClientRect(), center = bounds.top;
+    rendered.sort((a, b) => Math.abs(b.getBoundingClientRect().top - center) - Math.abs(a.getBoundingClientRect().top - center));
+    for (const old of rendered.slice(0, rendered.length - 8)) {
+      if (old === element || old.dataset.rendering) continue;
+      const rect = old.getBoundingClientRect();
+      if (rect.bottom >= bounds.top - 700 && rect.top <= bounds.bottom + 700) continue;
+      const canvas = old.querySelector('canvas'); if (canvas) { canvas.width = 0; canvas.height = 0; }
+      old.innerHTML = old.classList.contains('flow-art') ? '' : `<span class="pdf-page-label">${old.dataset.page} / ${total}</span><div class="pdf-placeholder">第 ${old.dataset.page} 页</div>`;
+      delete old.dataset.rendered;
+    }
+  }
+}
+
 async function renderPdfPage(element, pdf = livePdf, generation = renderingGeneration, redraw = false) {
   if (!pdf || (element.dataset.rendered && !redraw) || element.dataset.rendering) return;
   element.dataset.rendering = 'true';
@@ -684,12 +883,27 @@ async function renderPdfPage(element, pdf = livePdf, generation = renderingGener
     const page = await pdf.getPage(Number(element.dataset.page));
     if (generation !== renderingGeneration) return;
     const natural = page.getViewport({ scale: 1 });
+    if (element.classList.contains('flow-art')) {
+      const { box } = active.pageSizes[page.pageNumber - 1].parts[Number(element.dataset.part)];
+      const [x, y, right, bottom] = box, w = right - x, h = bottom - y;
+      const width = element.clientWidth;
+      if (!width) return;
+      const scale = Math.min(width / w * Math.min(devicePixelRatio || 1, 2), 4096 / Math.max(w, h), Math.sqrt(5000000 / (w * h)));
+      const canvas = pendingCanvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(w * scale)); canvas.height = Math.max(1, Math.round(h * scale));
+      await page.render({ canvasContext: canvas.getContext('2d'), viewport: page.getViewport({ scale }), transform: [1, 0, 0, 1, -x * scale, -y * scale] }).promise;
+      if (generation !== renderingGeneration) return;
+      element.replaceChildren(canvas); committed = true;
+      pdfRenderSizes.set(element, { width });
+      markPdfRendered(element, pdf.numPages);
+      return;
+    }
     const uniform = element.dataset.sheet === 'true';
     const bounds = element.getBoundingClientRect();
     const inside = uniform ? fitPageInside(natural, bounds) : null;
     const scale = inside ? inside.scale : element.clientWidth / natural.width;
     const viewport = page.getViewport({ scale });
-    if (!uniform) element.style.height = `calc(var(--pdf-page-width) * ${natural.height / natural.width})`;
+    if (!uniform && !element.closest('.reflow-sheet')) element.style.height = `calc(var(--pdf-page-width) * ${natural.height / natural.width})`;
     element.style.setProperty('--scale-factor', viewport.scale);
     element.style.setProperty('--total-scale-factor', viewport.scale);
     const canvas = document.createElement('canvas');
@@ -727,19 +941,7 @@ async function renderPdfPage(element, pdf = livePdf, generation = renderingGener
       const at = text.toLowerCase().indexOf(selection.text.toLowerCase());
       if (at >= 0) { selectionRange = rangeForOffsets(layer, at, at + selection.text.length); if (selectionRange) CSS.highlights.set('read-selection', new Highlight(selectionRange)); }
     }
-    element.dataset.rendered = 'true';
-    // Keep a bounded number of canvases instead of accumulating the whole textbook.
-    const rendered = $$('.pdf-page[data-rendered]');
-    if (rendered.length > 8) {
-      const center = $('#reading-scroll').getBoundingClientRect().top;
-      rendered.sort((a, b) => Math.abs(b.getBoundingClientRect().top - center) - Math.abs(a.getBoundingClientRect().top - center));
-      for (const old of rendered.slice(0, rendered.length - 8)) {
-        if (old === element || old.dataset.rendering) continue;
-        const canvas = old.querySelector('canvas'); if (canvas) { canvas.width = 0; canvas.height = 0; }
-        old.innerHTML = `<span class="pdf-page-label">${old.dataset.page} / ${pdf.numPages}</span><div class="pdf-placeholder">第 ${old.dataset.page} 页</div>`;
-        delete old.dataset.rendered;
-      }
-    }
+    markPdfRendered(element, pdf.numPages);
   } finally {
     if (!committed) { if (pendingCanvas) { pendingCanvas.width = pendingCanvas.height = 0; pendingCanvas.remove(); } pendingLayer?.remove(); }
     delete element.dataset.rendering;
@@ -847,10 +1049,10 @@ async function openDocument(id, restorePosition = true, source = null) {
   if (generation !== openGeneration) return;
   slideReader.destroy();
   active = documents.find(d => d.id === id) || documents[0];
+  originalPages = new Set(active.readingState?.originalPages || []);
   const saved = restorePosition ? active.readingState : null;
   const session = restorePosition ? readerSessions.get(active.id) : null;
-  readingTools?.reset(saved || {});
-  pdfMode = active.type === 'pdf' && (saved?.pdfMode === 'original' || (!saved?.pdfMode && (active.pages > 80 || active.scanned))) ? 'original' : 'reflow'; pdfZoom = Math.max(.6, Math.min(1.6, saved?.pdfZoom || 1));
+  pdfMode = active.type === 'pdf' && (saved?.pdfMode === 'original' || (!saved?.pdfMode && active.scanned)) ? 'original' : 'reflow'; pdfZoom = Math.max(.6, Math.min(1.6, saved?.pdfZoom || 1));
   pdfPageLayout = saved?.pdfPageLayout === 'double' ? 'double' : 'single';
   pdfSpreadFit = saved?.pdfSpreadFit === 'page' ? 'page' : 'width';
   slideMode = saved?.slideMode === 'text' ? 'text' : 'region'; slideZoom = Math.max(.6, Math.min(1.6, saved?.slideZoom || 1));
@@ -862,11 +1064,12 @@ async function openDocument(id, restorePosition = true, source = null) {
   if (isPresentation()) {
     $('#slide-number').innerHTML = active.slides.map(slide => `<option value="${slide.page}">${slide.page} / ${active.pages}</option>`).join('');
     slideReader.render(active, slideMode, slideZoom);
-  } else if (pdfMode === 'original') await renderOriginalPdf(); else renderText();
+  } else if (pdfMode === 'original') await renderOriginalPdf(); else await renderReflow();
   if (generation !== openGeneration) return;
   readerDocumentId = active.id;
+  readingTools?.reset(saved || {});
   currentRecord = session?.currentRecord || records.find(record => record.id === saved?.recordId && record.docId === active.id) || null;
-  selection = session?.selection || (currentRecord ? structuredClone(currentRecord.selected) : saved?.selected || null);
+  selection = resolvePdfSelection(active, session?.selection || (currentRecord ? structuredClone(currentRecord.selected) : saved?.selected || null));
   history = session?.history || conversationHistory(currentRecord, records);
   panel = session?.panel || 'explain';
   if (currentRecord?.result.localKind === 'search') {
@@ -906,7 +1109,16 @@ async function openDocument(id, restorePosition = true, source = null) {
   transfer($('#document-content .pdf-page, #document-content .slide-canvas') || $('#document-content'));
 }
 
+const compactHeader = matchMedia('(max-width:900px)');
+function placeDocumentSwitch() {
+  const picker = $('#document-switch');
+  if (compactHeader.matches && view === 'reader') $('.rail-theme').before(picker);
+  else $('.breadcrumb').append(picker);
+}
+compactHeader.addEventListener('change', placeDocumentSwitch);
+
 function updateView() {
+  placeDocumentSwitch();
   workspaceLayout?.cancelPromotion();
   closeTermPeek();
   $('.app-shell').dataset.view = view;
@@ -1052,7 +1264,7 @@ function renderAnswer(record) {
     const block = anchor && record.docId === active.id ? $('#document-content').querySelector('[data-block="' + CSS.escape(anchor.id) + '"]') : null;
     if (block) block.closest('.reading-block').dataset.noteNumber = String(active.blocks.findIndex(b => b.id === anchor.id) + 1);
     const jump = anchor ? `<button data-source="${escape(anchor.id)}" data-source-record="${escape(record.id)}">${icon('link')}核对${escape(location)}</button>` : '';
-    $('#assistant-body').innerHTML = `<div class="folio-definition"><h2 class="answer-title">${escape(word)}</h2><p class="folio-gloss">${escape(gloss || '')}</p><p class="folio-copy">${escape(r.summary)}</p><small>${escape(['内置词典',anchor?.section].filter(Boolean).join(' · '))}</small><div class="folio-actions">${jump}<button data-action="note-star" aria-pressed="${!!record.starred}">${icon(record.starred ? 'check' : 'bookmark')}${record.starred ? '已存术语本' : '存入术语本'}</button></div><details><summary>释义与来源</summary>${r.context ? `<p>${escape(r.context)}</p>` : ''}<p>${escape(r.limitations || '')}</p>${sources.map(c => `<button data-source="${escape(c.id)}" data-source-record="${escape(record.id)}">核对${escape(sourceLocation(record,c))}</button>`).join(' ')}</details><button class="note-compose-link" data-action="${modelReady() ? 'note-compose' : 'search-document'}">${modelReady() ? '针对选区提问' : '检索本文'} ↗</button></div>`;
+    $('#assistant-body').innerHTML = `<div class="folio-definition"><h2 class="answer-title">${escape(word)}</h2><p class="folio-gloss">${escape(gloss || '')}</p><p class="folio-copy">${escape(r.summary)}</p><details><summary>${escape(['内置词典',anchor?.section].filter(Boolean).join(' · '))} · 来源</summary>${r.context ? `<p>${escape(r.context)}</p>` : ''}<p>${escape(r.limitations || '')}</p>${sources.map(c => `<button data-source="${escape(c.id)}" data-source-record="${escape(record.id)}">核对${escape(sourceLocation(record,c))}</button>`).join(' ')}</details><div class="folio-actions">${jump}<button data-action="note-star" aria-pressed="${!!record.starred}">${icon(record.starred ? 'check' : 'bookmark')}${record.starred ? '已存术语本' : '存入术语本'}</button><button class="note-compose-link" data-action="${modelReady() ? 'note-compose' : 'search-document'}">${modelReady() ? '针对选区提问' : '检索本文'} ↗</button></div></div>`;
     alignMargin();
     return;
   }
@@ -1105,6 +1317,7 @@ function renderTermPeek() {
   const label = pending ? '生成中…' : error ? '未完成' : result?.cached ? '本机缓存' : result?.mode === 'model' ? '语境释义' : unknown ? '未收录' : '内置词典';
   const copy = result?.brief || result?.summary;
   peek.innerHTML = `<div class="term-peek-heading"><strong>${escape(briefExplanation(selected.text, 90))}</strong><span class="term-peek-label">${label}</span>${result?.cached ? `<button class="icon-button" data-action="retry-peek" aria-label="重新生成短释义" title="重新生成短释义">${icon('refresh')}</button>` : ''}<button class="icon-button" data-action="close-peek" aria-label="关闭选区解释">${icon('close')}</button></div><div class="term-peek-copy">${escape(error || (copy ? briefExplanation(copy) : pending ? '正在结合语境解读…' : ''))}</div><div class="term-peek-actions">${error ? '<button data-action="retry-peek">重试</button><button data-action="models">模型连接</button>' : unknown ? '<button data-action="models">连接模型解释' + icon('arrow-right') + '</button><button data-action="peek-detail">查看原文</button>' : '<button data-action="peek-detail">继续解读' + icon('arrow-right') + '</button><button data-action="ask-focus">' + (modelReady() ? '追问' : '检索原文') + '</button>'}${active.type === 'pdf' ? '<button data-action="peek-tools">选区工具</button>' : ''}</div>`;
+  if (hanCharacter.test(selected.text)) $('.term-peek-heading strong').dataset.script = 'han';
   peek.setAttribute('aria-busy', String(pending));
   peek.classList.remove('hidden'); positionTermPeek();
   if (entering) move(peek, [{ opacity: 0, transform: 'translateY(4px) scale(.97)' }, { opacity: 1, transform: 'none' }], 200);
@@ -1602,7 +1815,7 @@ async function jumpToSource(id, record = currentRecord, returning = true) {
   if (active.id !== record.docId) { await openDocument(record.docId, false); selection = record.selected; currentRecord = record; renderAssistant(); }
   if (returning) return readingTools.navigateSource(source, () => jumpToSource(id, record, false));
   if (isPresentation() && source.page) { slideReader.jump(source.page, scrollBehavior()); if (record.selected.page === source.page) slideReader.showSelection(record.selected); return; }
-  if (pdfMode === 'original' && source.page) {
+  if (source.page && (pdfMode === 'original' || $(`.reflow-sheet .pdf-page[data-page="${Number(source.page)}"]`))) {
     const page = document.querySelector(`.pdf-page[data-page="${source.page}"]`);
     if (!page) { toast('原文页面不存在，请重新导入文档。'); return; }
     page.scrollIntoView({ block: 'start', behavior: scrollBehavior() });
@@ -1617,7 +1830,11 @@ async function jumpToSource(id, record = currentRecord, returning = true) {
     } else { page.classList.add('source-flash'); setTimeout(() => page.classList.remove('source-flash'), 3000); toast('已定位到原文页面；当前排版无法精确对应句子。'); }
     return;
   }
-  const element = Array.from($('#document-content').querySelectorAll('[data-block]')).find(el => el.dataset.block === id);
+  const elements = $$('#document-content [data-block]');
+  const element = elements.find(el => el.dataset.block === id) || (source.page && (elements.find(el =>
+    Number(el.closest('[data-page]')?.dataset.page) === source.page && el.textContent.includes(record.selected?.text || source.text)
+  ) || $(`#document-content [data-page="${Number(source.page)}"]`)));
+  if (element?.closest('details')) element.closest('details').open = true;
   if (element) {
     element.scrollIntoView({ behavior: scrollBehavior(), block: 'center' }); element.classList.add('source-flash');
     setTimeout(() => element.classList.remove('source-flash'), 3000);
@@ -1907,7 +2124,7 @@ function updateProgress() {
   $('#reading-progress').textContent = `阅读进度 ${Math.round(progress * 100)}%`;
   $('#progress-fill').style.transform = `scaleX(${progress})`;
   if (active?.type === 'pdf') {
-    const pages = $$('#document-content ' + (pdfMode === 'original' ? '.pdf-page' : '[data-page]'));
+    const pages = $$('#document-content ' + (pdfMode === 'original' ? '.pdf-page' : '[data-page]:not(details .reading-block)'));
     const top = el.getBoundingClientRect().top + 48;
     let lo = 0, hi = pages.length - 1;
     while (lo < hi) { const mid = Math.ceil((lo + hi) / 2); if (pages[mid].getBoundingClientRect().top <= top) lo = mid; else hi = mid - 1; }
@@ -1941,7 +2158,7 @@ async function jumpToPdfPage(page) {
   visiblePdfPage = page; $('#pdf-page-number').value = page;
   if (pdfMode === 'original') revealPdfPageHorizontally(target);
   updateProgress();
-  if (pdfMode === 'original') await renderPdfPage(target);
+  if (target.classList.contains('pdf-page')) await renderPdfPage(target);
   updateProgress(); rememberReader();
 }
 $('#pdf-navigation').addEventListener('submit', event => { event.preventDefault(); void jumpToPdfPage(Number($('#pdf-page-number').value)).catch(error => toast(error.message)); });
@@ -1967,17 +2184,20 @@ async function confirmRemoval(title, message) {
   });
 }
 
-async function changePdfMode(mode) {
+async function changePdfMode(mode, page = visiblePdfPage) {
   readingTools?.restoreFocus();
   if (active.type !== 'pdf' || mode === pdfMode) return;
-  const page = visiblePdfPage;
   stopRequest(); clearSelection(); currentRecord = null;
-  await teardownPdf(); pdfMode = mode;
+  pdfMode = mode;
+  const teardown = teardownPdf(), generation = renderingGeneration;
+  await teardown;
+  if (generation !== renderingGeneration) return;
   syncPdfPageLayout();
   setPressed('[data-pdf-mode]', b => b.dataset.pdfMode === mode);
   $('#font-value').textContent = mode === 'original' ? Math.round(pdfZoom * 100) + '%' : fontSize + ' px';
   renderAssistant();
-  if (mode === 'original') await renderOriginalPdf(); else renderText();
+  if (mode === 'original') await renderOriginalPdf(); else await renderReflow();
+  if (generation !== renderingGeneration) return;
   await jumpToPdfPage(page); updateProgress();
   revealSurface($('#document-content'));
 }
@@ -2015,6 +2235,8 @@ document.addEventListener('click', async event => {
     if (button.dataset.document) { await openDocument(button.dataset.document, true, button.querySelector('.document-cover') || $('#resume-thumbnail .document-cover')); return; }
     if (button.dataset.panel) { if (button.dataset.panel === 'explain' && currentRecord?.result.localKind === 'search') currentRecord = null; const changed = panel !== button.dataset.panel; panel = button.dataset.panel; renderAssistant(); if (changed) revealSurface($('#assistant-body'), 3); return; }
     if (button.dataset.selectMode) { selectMode = button.dataset.selectMode; setPressed('[data-select-mode]', b => b === button); return; }
+    if (button.dataset.originalPage) { await changePdfMode('original', Number(button.dataset.originalPage)); return; }
+    if (button.dataset.keepPage) { await togglePageLayout(Number(button.dataset.keepPage)); return; }
     if (button.dataset.pdfMode) { await changePdfMode(button.dataset.pdfMode); return; }
     if (button.dataset.pageLayout) { changePdfPageLayout(button.dataset.pageLayout); return; }
     if (button.dataset.slideMode) { slideMode = button.dataset.slideMode; slideReader.setMode(slideMode); setPressed('[data-slide-mode]', b => b === button); $('#slide-hint').textContent = slideMode === 'region' ? '拖动框选图片或文字，再向右侧提问' : '点击幻灯片上的文字区域，再向右侧提问'; return; }
@@ -2264,7 +2486,19 @@ async function init() {
       await storage('readingStates', 'put', active.readingState);
     }
     $('#library-search').value = libraryState.query;
-    if (settings.resumeOnLaunch && id && documents.some(doc => doc.id === id)) await openDocument(id);
+    if (reflowPreview) {
+      const previewId = 'river-atlas-preview';
+      if (!documents.some(doc => doc.id === previewId)) {
+        const response = await fetch('/previews/river-atlas.pdf');
+        if (!response.ok) throw new Error('图文样本未能打开。');
+        const parsed = await importPdf(await response.blob(), () => {});
+        const preview = { id: previewId, title: '河流图志', subtitle: 'Reading a River', type: 'pdf', createdAt: Date.now(), ...parsed };
+        await storage('documents', 'put', preview); documents.unshift(preview);
+      }
+      await openDocument(previewId, false);
+      requestAnimationFrame(() => { void jumpToPdfPage(2).catch(error => toast(error.message)); });
+    }
+    else if (settings.resumeOnLaunch && id && documents.some(doc => doc.id === id)) await openDocument(id);
     else { updateView(); renderLibrary(); $('#library-view').scrollTop = libraryState.scrollTop; }
   } catch (error) {
     $('#library-empty').classList.add('hidden');

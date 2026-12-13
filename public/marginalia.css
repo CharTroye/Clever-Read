@@ -96,7 +96,11 @@
   .app-shell[data-view="reader"]:is(:has(#document-content.ppt-slides),:has(#reader-workspace[data-outline-open="false"] #document-content.pdf-pages)) { grid-template-columns:minmax(0,1fr); }
   .app-shell[data-view="reader"]:is(:has(#document-content.ppt-slides),:has(#reader-workspace[data-outline-open="false"] #document-content.pdf-pages)) > .folio-rail { display:none; }
   .app-shell[data-view="reader"]:is(:has(#document-content.ppt-slides),:has(#reader-workspace[data-outline-open="false"] #document-content.pdf-pages)) > :is(.workspace,.topbar,.app-footer) { grid-column:1; }
-  .app-shell[data-view="reader"] .reader-layout:not([data-compare="true"]):has(#document-content.document-content) { grid-template-columns:minmax(0,1fr) 6px var(--assistant-width); }
+  .app-shell[data-view="reader"][data-focus="false"] .reader-layout:not([data-compare="true"]):has(#document-content.document-content) { grid-template-columns:minmax(0,1fr) 6px var(--assistant-width); }
+  .app-shell[data-view="reader"][data-focus="true"] .reader-layout:not([data-compare="true"]) > .reading-column {
+    --flow-text-measure:calc(var(--body-size,18px) * 46);
+    --flow-figure-width:var(--reading-text-width,1040px);
+  }
   .app-shell[data-view="reader"] .reading-scroll:has(> .document-content) { padding:32px clamp(20px,3vw,58px) 36px; background:var(--paper); }
   .app-shell .reader-layout:has(.document-content) .assistant-panel[data-kind="note"] {
     align-self:start; max-height:calc(100% - var(--note-offset,24px) - 10px); height:auto; min-height:0; margin:var(--note-offset,24px) 20px 0 0;

@@ -6,9 +6,18 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { PDF_LIMITS, validateImportFile, outlineBatches, validateOutlineInput, validateOutlineResult, localPdfChapters, currentChapter, outlineTree, filterOutlineTree } from '../public/outline.mjs';
-import { pdfBookmarks, pdfOutlineText, pdfPageText } from '../public/documents.mjs';
+import { pdfBookmarks, pdfOutlineText, pdfPageText, simplePdfText } from '../public/documents.mjs';
 import { OutlineSidebar } from '../public/outline-ui.mjs';
 import { createServer } from '../server.mjs';
+
+test('PDF reflow retains source layout for scans, separated columns and raised or rotated text', () => {
+  const run = (x, y, str = 'Text') => ({ str, width: 30, height: 12, dir: 'ltr', transform: [12, 0, 0, 12, x, y] });
+  assert.ok(simplePdfText([run(40, 100), run(72, 100), run(40, 84)], 500));
+  for (const items of [[], [run(40, 100), run(250, 100)], [run(40, 100), run(40, 82), run(250, 100)],
+    [run(40, 100), run(70, 104)], [{ ...run(40, 100), transform: [0, 12, -12, 0, 40, 100] }]]) {
+    assert.equal(simplePdfText(items, 500), false);
+  }
+});
 
 test('textbook PDF limits are independent of other file formats', () => {
   assert.doesNotThrow(() => validateImportFile({ size: 180 * 1024 * 1024 }, 'pdf'));

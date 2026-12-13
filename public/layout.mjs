@@ -42,7 +42,7 @@ export function initWorkspaceLayout(prefix, { beforeChange = () => null, duringC
   let paneFrame = 0, paneValue = 0, paneVelocity = 0, paneTarget = 0, paneTime = 0, panePosition = null;
   let workspaceWidth = workspace.clientWidth;
   let paneGeometry = null;
-  const fixedMargin = () => !compact.matches && shell.dataset.view === 'reader' && reader.dataset.compare !== 'true' && !!reader.querySelector('#document-content.document-content');
+  const reflowReader = () => shell.dataset.view === 'reader' && reader.dataset.compare !== 'true' && !!reader.querySelector('#document-content.document-content');
   const livePdf = () => shell.dataset.view === 'reader' && !!reader.querySelector('.pdf-pages') && reader.dataset.compare !== 'true' && !compact.matches;
   function stopPane() { cancelAnimationFrame(paneFrame); paneFrame = 0; paneVelocity = 0; paneTime = 0; delete shell.dataset.paneMoving; }
   function preparePane(position) {
@@ -131,14 +131,16 @@ export function initWorkspaceLayout(prefix, { beforeChange = () => null, duringC
   function change(next, { panelMotion = true, animate = true, promoting = false } = {}) {
     if (!promoting) cancelPromotion();
     if (next === focused) { update(); return; }
-    if ((compact.matches || fixedMargin()) && shell.dataset.view === 'reader') {
-      const restore = next && !compact.matches;
-      focused = next;
-      update();
-      if (restore) (returnTarget?.isConnected ? returnTarget : toggle).focus({ preventScroll:true });
+    if (compact.matches && shell.dataset.view === 'reader') {
+      focused = next; update();
       return;
     }
     const position = paneFrame ? panePosition : beforeChange();
+    if (reflowReader()) {
+      focused = next; update(); afterChange(position);
+      if (focused) (returnTarget?.isConnected ? returnTarget : toggle).focus({ preventScroll:true });
+      return;
+    }
     if (livePdf() && !promoting) {
       preparePane(position);
       paneTarget = next ? 0 : setWidth(width); panePosition = position; focused = next;
@@ -188,7 +190,7 @@ export function initWorkspaceLayout(prefix, { beforeChange = () => null, duringC
       return;
     }
     const complete = () => { promotion = null; if (questionFocus) document.querySelector('#question').focus({ preventScroll: true }); questionFocus = false; };
-    if (!focused || compact.matches || fixedMargin()) { change(false); if (focusQuestion) document.querySelector('#question').focus({ preventScroll: true }); return; }
+    if (!focused || compact.matches || reflowReader()) { change(false); if (focusQuestion) document.querySelector('#question').focus({ preventScroll: true }); return; }
     const visible = setWidth(width), rect = reader.getBoundingClientRect(), style = getComputedStyle(assistant);
     const ml = parseFloat(style.marginLeft) || 0, mr = parseFloat(style.marginRight) || 0, mt = parseFloat(style.marginTop) || 0, mb = parseFloat(style.marginBottom) || 0;
     assistant.inert = false; assistant.setAttribute('aria-hidden', 'false');

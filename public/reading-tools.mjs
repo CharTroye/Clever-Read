@@ -1,5 +1,6 @@
 import { addQuote, combinedSelection, sentenceSegments, translationKey } from './connected-reading.mjs';
 import { move, motionAllowed } from './motion.mjs';
+import { resolvePdfSelection } from './pdf-flow.mjs';
 const $ = selector => document.querySelector(selector);
 const escape = text => String(text ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
@@ -51,7 +52,7 @@ export class ReadingTools {
   }
   reset(saved = {}) {
     this.cancelTranslation(); this.restoreFocus(false); this.closeComparison(); this.returnSpot = null;
-    this.quotes = (saved.quotes || []).filter(q => this.getDoc()?.blocks.some(b => b.id === q.blockId)).slice(0, 4);
+    this.quotes = (saved.quotes || []).map(q => resolvePdfSelection(this.getDoc(), q)).filter(q => this.getDoc()?.blocks.some(b => b.id === q.blockId)).slice(0, 4);
     this.translations.clear(); this.pdfSentenceRanges = []; globalThis.CSS?.highlights?.delete('translation-link'); this.renderQuotes(); this.updateContext();
   }
   snapshot() { return this.quotes.map(q => { const value = { ...q }; delete value.image; return value; }); }
@@ -80,12 +81,14 @@ export class ReadingTools {
     if (paragraph && root.classList.contains('document-content')) {
       const wrapper = paragraph.closest('.reading-block');
       if (!wrapper) { this.focus = null; return; }
+      const disclosure = paragraph.closest('details');
+      if (disclosure) disclosure.open = true;
       root.classList.add('content-focused'); wrapper.classList.add('focused-block');
       this.focus.element = wrapper;
       $('#reading-scroll').scrollTop = 0;
       move(wrapper, [{ opacity: .65, transform: 'translateY(6px)' }, { opacity: 1, transform: 'none' }], 240);
     } else {
-      const page = root.querySelector(`[data-page="${Number(selected.page)}"]`);
+      const page = root.querySelector(`:is(.pdf-page,.ppt-slide)[data-page="${Number(selected.page)}"]`);
       if (!page) { this.focus = null; throw new Error('找不到原文页面，请重新选择。'); }
       if (page.classList.contains('pdf-page')) await this.renderPage(page);
       const canvas = page.querySelector('.slide-canvas');
@@ -171,10 +174,9 @@ export class ReadingTools {
       return doc.blocks.slice(start, end + 1).filter(b => !b.unreadable && !b.heading);
     }
     const scrollRect = $('#reading-scroll').getBoundingClientRect();
-    const page = [...$('#document-content').querySelectorAll('.pdf-page,.ppt-slide')].find(el => el.getBoundingClientRect().bottom > scrollRect.top + 40);
-    if (page) return doc.blocks.filter(b => b.page === Number(page.dataset.page) && !b.unreadable);
-    const block = [...$('#document-content').querySelectorAll('[data-block]')].find(el => el.getBoundingClientRect().bottom > scrollRect.top + 40);
-    return doc.blocks.filter(b => b.id === block?.dataset.block);
+    const target = [...$('#document-content').querySelectorAll('.pdf-page,.ppt-slide,[data-block]')].find(el => el.getBoundingClientRect().bottom > scrollRect.top + 40);
+    if (target?.dataset.page) return doc.blocks.filter(b => b.page === Number(target.dataset.page) && !b.unreadable);
+    return doc.blocks.filter(b => b.id === target?.dataset.block);
   }
   async translate() {
     this.cancelTranslation();

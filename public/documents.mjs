@@ -1,5 +1,6 @@
 import { normalizeText, splitParagraphs } from './core.mjs';
 import { PDF_LIMITS, mergeOutline } from './outline.mjs';
+import { articleParts, graphicRegions, pdfCharacters } from './pdf-flow.mjs';
 
 let pdfModule;
 export async function pdfLibrary() {
@@ -50,7 +51,8 @@ export function pdfOutlineText(items, page) {
     if (typeof item.str !== 'string') continue;
     const y = item.transform?.[5];
     if (lastY !== null && Math.abs(y - lastY) > 3 && line.trim()) finish();
-    line += (line ? ' ' : '') + item.str; lastY = y;
+    const str = pdfCharacters(item.str);
+    line += (line && !joinsCjk(line, str) ? ' ' : '') + str; lastY = y;
     height = Math.max(height, Math.abs(item.height || item.transform?.[3] || 0));
     if (item.hasEOL && line.trim()) finish();
   }
@@ -64,7 +66,8 @@ export function pdfOutlineText(items, page) {
   )).slice(0, 8).map(line => line.text);
   // Keep opening context plus title candidates from anywhere on this physical page.
   // This avoids sending almost a full page for every page of a long textbook.
-  const opening = text.slice(0, 260);
+  const opening = text.length > 260 && text.lastIndexOf('\n', 260) > 0
+    ? text.slice(0, text.lastIndexOf('\n', 260)) : text.slice(0, 260);
   return [opening, ...headings.filter(heading => !opening.includes(heading))].join('\n').slice(0, 1600);
 }
 
@@ -78,22 +81,79 @@ export function joinedPdfWord(previous, item) {
   return Math.abs(b[5] - a[5]) <= em * .12 && Math.abs(gap) <= em * .12;
 }
 
-export function pdfPageText(items) {
+function joinsCjk(left, right) {
+  return /[\p{Script=Han}。！？；：，、）》」』】”’“‘（《「『【]$/u.test(left) &&
+    /^[\p{Script=Han}。！？；：，、）》」』】”’“‘（《「『【]/u.test(right);
+}
+
+export function pdfPageText(items, { paragraphs = false } = {}) {
   const lines = [];
   let line = '';
-  let lastY = null, previous = null;
+  let lastY = null, previous = null, lastGlyph = null;
   for (const item of items) {
     if (!('str' in item)) continue;
     const y = item.transform?.[5];
     if (lastY !== null && Number.isFinite(y) && Math.abs(y - lastY) > 3 && line.trim()) { lines.push(line.trim()); line = ''; }
-    const str = item.str;
-    const adjacentChinese = /[\u4e00-\u9fff]$/.test(line) && /^[\u4e00-\u9fff]/.test(str);
-    line += (line && !adjacentChinese && !joinedPdfWord(previous, item) && !line.endsWith(' ') && !str.startsWith(' ') ? ' ' : '') + str;
+    const str = pdfCharacters(item.str);
+    if (paragraphs && str.trim()) {
+      if (lastGlyph && lastGlyph.transform[5] - y > 1.8 * Math.min(lastGlyph.height, item.height)) lines.push('\n\n');
+      lastGlyph = item;
+    }
+    line += (line && !joinsCjk(line, str) && !joinedPdfWord(previous, item) && !line.endsWith(' ') && !str.startsWith(' ') ? ' ' : '') + str;
     previous = item; lastY = y;
     if (item.hasEOL && line.trim()) { lines.push(line.trim()); line = ''; }
   }
   if (line.trim()) lines.push(line.trim());
-  return normalizeText(lines.join(' ').replace(/([a-z])-\s+([a-z])/g, '$1$2'));
+  let result = '';
+  for (const next of lines) {
+    const tight = joinsCjk(result, next) || /\p{L}-$/u.test(result) && /^\p{L}/u.test(next);
+    result += (result && !tight ? ' ' : '') + next;
+  }
+  return normalizeText(result.replace(/ *\n\n */g, '\n\n'));
+}
+
+// Only reflow text when the extracted runs describe a single horizontal column.
+export function simplePdfText(items, pageWidth) {
+  let previous, rightEdge = 0;
+  for (const item of items) {
+    if (!item.str?.trim()) continue;
+    const matrix = item.transform;
+    if (!matrix || item.dir !== 'ltr' || matrix[0] <= 0 || matrix[3] <= 0 || Math.abs(matrix[1]) + Math.abs(matrix[2]) > .1 || /[\uFFFD∑∫√∏∂⎛⎡]/u.test(item.str)) return false;
+    const [, , , , x, y] = matrix;
+    const em = Math.max(1, item.height || matrix[3]);
+    if (previous) {
+      const dy = y - previous.y;
+      if (dy > Math.min(em, previous.em) * .22) return false;
+      if (Math.abs(dy) < Math.min(em, previous.em) * .8) {
+        if (Math.abs(dy) > Math.min(em, previous.em) * .2 || x < previous.x - 1 || x - rightEdge > Math.min(pageWidth * .065, em * 2.5)) return false;
+      }
+    }
+    previous = { x, y, em }; rightEdge = x + item.width;
+  }
+  return !!previous;
+}
+
+export const PDF_FLOW_VERSION = 3;
+export async function pdfReflowSize(page, content) {
+  const viewport = page.getViewport({ scale: 1 });
+  const { width, height } = viewport;
+  const size = { width, height, reflow: 'original', flowVersion: PDF_FLOW_VERSION };
+  try {
+    const { items } = content || await page.getTextContent();
+    if (page.rotate || !items.some(run => run.str?.trim())) return size;
+    const library = await pdfLibrary();
+    const operations = await page.getOperatorList();
+    const parts = articleParts(items, graphicRegions(operations, library, viewport), viewport, pdfPageText);
+    if (parts?.length) { size.reflow = 'article'; size.parts = parts; }
+  } catch { /* Keep the complete source page whenever layout inspection fails. */ }
+  return size;
+}
+
+export function articleBlocks(size, page) {
+  return size.parts.flatMap((part, i) => {
+    const text = part.text || part.labels;
+    return text ? [{ id: `pdf-article-${page}-${i}`, section: `第 ${page} 页`, page, text }] : [];
+  });
 }
 
 export async function importPdf(file, progress, { signal } = {}) {
@@ -109,9 +169,9 @@ export async function importPdf(file, progress, { signal } = {}) {
       signal?.throwIfAborted();
       progress(`正在解析 PDF · ${page} / ${pdf.numPages} 页`, page, pdf.numPages);
       const pdfPage = await pdf.getPage(page);
-      const viewport = pdfPage.getViewport({ scale: 1 });
-      pageSizes.push({ width: viewport.width, height: viewport.height });
       const content = await pdfPage.getTextContent();
+      const size = await pdfReflowSize(pdfPage, content);
+      pageSizes.push(size);
       signal?.throwIfAborted();
       const text = pdfPageText(content.items);
       characters += text.length;
@@ -120,6 +180,8 @@ export async function importPdf(file, progress, { signal } = {}) {
       if (!text) {
         unreadablePages++;
         blocks.push({ id: `pdf-${page}-empty`, text: '此页没有可提取的文字，可能是扫描图像。', section: `第 ${page} 页`, page, unreadable: true });
+      } else if (size.reflow === 'article') {
+        blocks.push(...articleBlocks(size, page));
       } else {
         for (const block of splitParagraphs(text, `pdf-${page}`)) blocks.push({ ...block, section: `第 ${page} 页`, page });
       }
