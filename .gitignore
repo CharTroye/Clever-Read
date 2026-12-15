@@ -12,3 +12,5 @@ __pycache__/
 *.pyc
 # Local reading prototype contains excerpts from a personally imported textbook.
 public/previews/reflow*
+# Optional offline translation model and runtime, installed with scripts/install-translation.py
+public/vendor/press-local/

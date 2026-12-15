@@ -1,5 +1,12 @@
 // Appearance preferences stay separate from model connections and document data.
-export const styleThemes = { swiss: 'gray', editorial: 'gray', classic: 'graphite', paper: 'gray' };
+// Retain the stored "swiss" key for the original green edition.
+export const readingStyles = {
+  swiss: { name: '墨绿渐变', description: '深苔绿书脊 · 暖白纸面', theme: 'gray' },
+  editorial: { name: '编辑档案', description: '藏蓝书脊 · 米色纸面', theme: 'gray' },
+  classic: { name: '经典石墨', description: '石墨侧栏 · 简洁圆角', theme: 'graphite' },
+  paper: { name: '纸本', description: '栗棕书脊 · 柔和纸色', theme: 'gray' }
+};
+export const styleThemes = Object.fromEntries(Object.entries(readingStyles).map(([id, style]) => [id, style.theme]));
 
 export function appearancePreferences(saved = {}, { existing = false, systemTheme = 'gray' } = {}) {
   const style = Object.hasOwn(styleThemes, saved.style) ? saved.style : existing ? 'classic' : 'swiss';

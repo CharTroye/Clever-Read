@@ -8,7 +8,8 @@ import { importPresentationPdf } from './presentation-pdf.mjs';
 import { categoryName, categoryNames, filterDocuments, documentMeta, readingPosition } from './library.mjs';
 import { renderExplanation, briefExplanation } from './reading-ui.mjs';
 import { sameTarget, conversationTurns, conversationHistory, turnQuestion } from './reading-thread.mjs';
-import { appearancePreferences, styleThemes, documentCover } from './appearance.mjs';
+import { appearancePreferences, readingStyles, documentCover } from './appearance.mjs';
+import { spaces, spaceId, partitionLibrary, moveBetweenShelves, makeExtract, extractKey, extractMarkdown } from './spaces.mjs';
 import { motionAllowed, move, stopMotion, revealSurface, leaveSurface, captureTransfer, questionTransfer, moveStyleFrame, openDialog, closeDialog } from './motion.mjs';
 import { ReadingTools } from './reading-tools.mjs';
 import { sentenceSegments, quotedContexts } from './connected-reading.mjs';
@@ -21,6 +22,9 @@ import { pageLayout, spreadStart, spreadPages, adjacentPdfPage, spreadReadingPag
 import { captureReadingMotion, finishReadingMotion } from './reading-motion.mjs';
 import { resolvePdfSelection } from './pdf-flow.mjs';
 import { TextHighlights } from './text-highlights.mjs';
+import { defaultBook, bookId, checkBookName, isWord, offlineTranslation, pressContext, pressHistory } from './press.mjs';
+import { readingIndex, loadReadingIndex, readingLookup, phraseAt, headword, vocabularyFor, vocabularyHits,
+  shortGloss, readingHint, encounters, readingStats, groupedEntries, highlightedTerm, entryTerm } from './press-reading.mjs';
 
 const $ = selector => document.querySelector(selector);
 const $$ = selector => Array.from(document.querySelectorAll(selector));
@@ -141,6 +145,14 @@ function sizeQuestion() {
 let db;
 let documents = [];
 let records = [];
+let extracts = [];
+let library;
+let space = 'research';
+let switching = false;
+let pendingExtract;
+let reviewFilter = false;
+let deskScope = '';
+let books = [defaultBook], activeBook = '', editingBook = '';
 let active;
 let selection = null;
 let selectionRange = null;
@@ -149,6 +161,9 @@ let currentRecord = null;
 let view = 'library';
 let panel = 'explain';
 let selectMode = 'word';
+let pressIndex = readingIndex(), vocabulary = vocabularyFor([], pressIndex);
+let pressMode = 'normal', deskView = 'contexts';
+const glossCache = new Map();
 let pdfMode = 'reflow';
 let originalPages = new Set();
 let fontSize = 18;
@@ -205,6 +220,8 @@ const query = new URLSearchParams(location.search);
 const reflowPreview = query.get('preview') === 'pdf-reflow';
 const qaSession = reflowPreview ? 'reflow-preview' : query.get('test-session')?.replace(/[^a-z0-9-]/gi, '').slice(0, 40);
 const storagePrefix = qaSession ? `clever-qa-${qaSession}` : 'clever';
+try { space = reflowPreview ? 'research' : spaceId(localStorage.getItem(storagePrefix + '-space')); } catch {}
+const spaceKey = key => storagePrefix + (space === 'research' ? '' : '-' + space) + '-' + key;
 const defaults = { enabled: false, endpoint: '', model: '', profileId: '', vision: false, depth: '入门', fontSize: 18, lineHeight: 1.85, clickAssist: true, resumeOnLaunch: false, theme: document.documentElement.dataset.theme || 'gray' };
 let hadPreferences = false;
 let settings = { ...defaults };
@@ -217,10 +234,14 @@ try {
 } catch { /* Use safe defaults for an interrupted settings write. */ }
 settings.theme = ['graphite', 'gray'].includes(settings.theme) ? settings.theme : defaults.theme;
 Object.assign(settings, appearancePreferences(settings, { existing: hadPreferences, systemTheme: defaults.theme }));
-try {
-  const saved = JSON.parse(localStorage.getItem(storagePrefix + '-library') || '{}');
-  libraryState = { filter: typeof saved.filter === 'string' ? saved.filter : 'all', query: typeof saved.query === 'string' ? saved.query.slice(0, 160) : '', scrollTop: Math.max(0, Number(saved.scrollTop) || 0), categories: Array.isArray(saved.categories) ? saved.categories.map(categoryName).filter(Boolean) : [] };
-} catch { /* Library preferences are optional. */ }
+function loadLibraryPreferences() {
+  libraryState = { filter: 'all', query: '', scrollTop: 0, categories: [] };
+  try {
+    const saved = JSON.parse(localStorage.getItem(spaceKey('library')) || '{}');
+    libraryState = { filter: typeof saved.filter === 'string' ? saved.filter : 'all', query: typeof saved.query === 'string' ? saved.query.slice(0, 160) : '', scrollTop: Math.max(0, Number(saved.scrollTop) || 0), categories: Array.isArray(saved.categories) ? saved.categories.map(categoryName).filter(Boolean) : [] };
+  } catch { /* Library preferences are optional. */ }
+  $('#library-search').value = libraryState.query;
+}
 
 const apiHeaders = () => ({ 'Content-Type': 'application/json', ...(qaSession ? { 'X-Clever-Test-Session': qaSession } : {}) });
 const isPresentation = () => ['ppt', 'pptx'].includes(active?.type) && Array.isArray(active?.slides);
@@ -281,9 +302,9 @@ function storage(store, method, value) {
 
 async function openStorage() {
   db = await new Promise((resolve, reject) => {
-    const request = indexedDB.open(qaSession ? 'clever-read-qa-' + qaSession : 'clever-read', 6);
+    const request = indexedDB.open(qaSession ? 'clever-read-qa-' + qaSession : 'clever-read', 8);
     request.onupgradeneeded = () => {
-      for (const name of ['documents', 'records', 'readingStates', 'translations', 'explanations', 'outlines', 'highlights']) if (!request.result.objectStoreNames.contains(name)) request.result.createObjectStore(name, { keyPath: 'id' });
+      for (const name of ['documents', 'records', 'readingStates', 'translations', 'explanations', 'outlines', 'highlights', 'memberships', 'extracts', 'wordBooks']) if (!request.result.objectStoreNames.contains(name)) request.result.createObjectStore(name, { keyPath: 'id' });
     };
     let blocked = false;
     request.onblocked = () => { blocked = true; reject(new Error('请关闭或刷新其他 Clever Read 页面，完成本地文档库升级。已有文档和阅读记录会保留。')); };
@@ -291,9 +312,11 @@ async function openStorage() {
     request.onerror = () => reject(request.error);
   });
   const savedStates = await storage('readingStates', 'getAll');
+  books = [defaultBook, ...(await storage('wordBooks','getAll')).sort((a,b) => a.createdAt - b.createdAt)];
   const savedOutlines = await storage('outlines', 'getAll');
   textHighlights.load(await storage('highlights', 'getAll'));
   [documents, records] = await Promise.all([storage('documents', 'getAll'), storage('records', 'getAll')]);
+  for (const record of records) if (!Array.isArray(record.contexts)) record.contexts = [];
   for (const doc of documents) {
     doc.outlineState = savedOutlines.find(state => state.id === doc.id) || doc.outlineState;
     if (doc.outlineState?.status === 'generating') doc.outlineState = { ...doc.outlineState, status: 'interrupted', message: '上次生成被中断，已保存的目录仍可使用；可点击重新生成。' };
@@ -306,6 +329,138 @@ async function openStorage() {
   }
   documents.sort((a, b) => b.createdAt - a.createdAt);
   records.sort((a, b) => b.createdAt - a.createdAt);
+  const [items, memberships] = await Promise.all([storage('extracts','getAll'), storage('memberships','getAll')]);
+  library = partitionLibrary(documents, records, items.sort((a,b) => b.createdAt - a.createdAt), memberships);
+  await loadSpace(space);
+}
+
+function shelfFor(id) {
+  return library.shelves[library.index.get(id) || 'research'];
+}
+
+function removeRow(rows, id) {
+  const index = rows.findIndex(row => row.id === id);
+  if (index >= 0) rows.splice(index, 1);
+}
+
+function storeMembership(doc, target, insert = false) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(insert ? ['memberships','documents'] : ['memberships'], 'readwrite');
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error || new Error('阅读空间未能保存。'));
+    if (insert) tx.objectStore('documents').add(doc);
+    tx.objectStore('memberships').put({ id: doc.id, space: target });
+  });
+}
+
+async function loadSpace(next) {
+  if (next === 'press') {
+    try { pressIndex = await loadReadingIndex(); }
+    catch { toast('词形索引暂不可用，仍可查单词和常用搭配。'); }
+  }
+  space = next;
+  ({ documents, records, extracts } = library.shelves[space]);
+  vocabulary = vocabularyFor(space === 'press' ? extracts : [], pressIndex);
+  const config = spaces[space];
+  loadLibraryPreferences();
+  if (!documents.length) { libraryState.query = ''; libraryState.filter = 'all'; $('#library-search').value = ''; }
+  let last;
+  try { last = localStorage.getItem(spaceKey('active')); } catch {}
+  active = documents.find(d => d.id === last) || documents[0];
+  featuredDocumentId = null;
+  reviewFilter = false;
+  deskScope = '';
+  $('#record-search').value = '';
+  $('#records-list').replaceChildren();
+  $('#desk-tools').replaceChildren();
+  $('#recent-reading div').replaceChildren();
+  $('.app-shell').dataset.spaceId = space;
+  $('#term-peek').classList.toggle('press-peek', space === 'press');
+  $('#term-peek').setAttribute('aria-label', space === 'press' ? '词义与译文' : '选区解释');
+  $('#selection-tools [data-action="explain"]').innerHTML = icon('open-book') + (space === 'press' ? '查词译句' : '解释');
+  globalThis.CSS?.highlights?.delete('press-word');
+  $('#space-tabs').innerHTML = Object.entries(spaces).map(([key, s]) =>
+    `<button type="button" data-space="${key}" aria-pressed="${space === key}">${s.name}</button>`).join('');
+  $('#back-label').textContent = config.name;
+  for (const button of $$('button[data-view="desk"], #selection-tools [data-action="extract"]')) {
+    button.hidden = !config.desk;
+    button.classList.toggle('hidden', !config.desk);
+  }
+  $('.library-navigation [data-view="desk"] b').textContent = config.desk || '';
+  $('.library-navigation [data-view="desk"] i').innerHTML = config.desk ? icon(config.icon) : '';
+  $('#reader-more-menu [data-view="desk"]').textContent = config.desk || '';
+  $('#selection-tools [data-action="extract"]').innerHTML = config.add ? icon(config.icon) + config.add : '';
+}
+
+async function releaseReader() {
+  ++openGeneration; clearTimeout(scrollTimer);
+  stopRequest(); clearSelection(); readingTools?.reset();
+  readerDocumentId = null; currentRecord = null; searchRecord = null;
+  panel = 'explain'; pdfMode = 'reflow'; originalPages.clear();
+  $('#question').value = ''; $('#margin-query').value = '';
+  $('#assistant-body').replaceChildren();
+  slideReader.destroy();
+  await teardownPdf();
+  $('#document-content').replaceChildren();
+  $('#text-chapters').replaceChildren(); $('.folio-outline').hidden = true;
+}
+
+async function switchSpace(next) {
+  if (next === space || switching || importing || !library || !Object.hasOwn(spaces, next)) return;
+  switching = true;
+  try {
+    if (view === 'library') libraryState.scrollTop = $('#library-view').scrollTop;
+    persistLibrary(); rememberReader();
+    await releaseReader();
+    await loadSpace(next);
+    try { localStorage.setItem(storagePrefix + '-space', space); } catch {}
+    view = 'library'; updateView(); renderLibrary();
+    $('#library-view').scrollTop = libraryState.scrollTop;
+    $('#collection-view').scrollTop = 0;
+    $('#space-tabs [aria-pressed="true"]').focus({ preventScroll:true });
+    revealSurface($('#library-view'), 4, 160);
+  } finally { switching = false; }
+}
+
+function spaceMenu(doc) {
+  return `<label class="menu-category">移至<select class="document-category" data-move-document="${escape(doc.id)}" aria-label="移动到其他阅读空间">${Object.entries(spaces).map(([key,s]) =>
+    `<option value="${key}" ${key === space ? 'selected' : ''}>${s.name}</option>`).join('')}</select></label>`;
+}
+
+$('#library-view').addEventListener('change', async event => {
+  const id = event.target.dataset.moveDocument, target = event.target.value;
+  if (!id || !Object.hasOwn(spaces, target) || target === space || switching) return;
+  const doc = documents.find(d => d.id === id);
+  if (!doc || doc.type === 'sample') return;
+  event.target.value = space;
+  event.target.closest('[popover]')?.hidePopover();
+  if (doc.checksum && library.shelves[target].documents.some(d => d.checksum === doc.checksum)) {
+    toast('目标空间已有相同文件。两份文档和各自的记录均已保留。'); return;
+  }
+  if (!await confirmRemoval(`移至${spaces[target].name}？`,
+    `《${doc.title}》的进度、标注、阅读记录和摘录会一起移动。可在目标空间移回。`, '移动')) return;
+  switching = true;
+  try {
+    if (readerDocumentId === id) await releaseReader();
+    await storeMembership(doc, target);
+    moveBetweenShelves(library, id, target);
+    refreshVocabulary();
+    if (active?.id === id) active = documents[0];
+    if (!documents.length) {
+      libraryState.query = ''; libraryState.filter = 'all'; $('#library-search').value = ''; persistLibrary();
+    }
+    renderLibrary();
+    toast(`已将文档和记录移至「${spaces[target].name}」。`);
+  } catch { toast('移动失败，文档仍在当前空间。'); }
+  finally { switching = false; }
+});
+
+function renderVacantLibrary() {
+  const config = spaces[space];
+  $('#library-empty').innerHTML = `<div class="empty-spine" aria-hidden="true">${icon(config.icon)}<span>${config.name}</span></div>
+    <div><h2>${space === 'study' ? '从第一章开始' : space === 'press' ? '从一篇外刊开始' : '从一篇文献开始'}</h2>
+    <p>${config.guide}</p><p>已有文档可在原空间的「更多操作」中选择「移至」。</p>
+    <button class="quiet-button" data-action="import">${icon('plus')}导入文件或粘贴文本</button></div>`;
 }
 
 function persistPreferences() {
@@ -333,7 +488,12 @@ function renderFeatured(filtered, direction = 0) {
   const featured = filtered.find(doc => doc.id === featuredDocumentId) || filtered.find(doc => doc.id === last?.id) || filtered[0];
   $('#resume-reading').classList.toggle('hidden', !featured);
   $('.deck-navigation').classList.toggle('hidden', filtered.length < 2);
-  if (!featured) return;
+  if (!featured) {
+    for (const button of [$('#resume-document'), $('.resume-cover-button')]) delete button.dataset.document;
+    $('#resume-title').replaceChildren(); $('#resume-title').removeAttribute('aria-label');
+    $('#resume-thumbnail').replaceChildren(); $('.resume-cover-button').removeAttribute('aria-label');
+    return;
+  }
   featuredDocumentId = featured.id;
   $('#resume-document').dataset.document = featured.id;
   $('.resume-cover-button').dataset.document = featured.id;
@@ -345,7 +505,11 @@ function renderFeatured(filtered, direction = 0) {
   $('#resume-title').setAttribute('aria-label', featured.title);
   $('.resume-label').textContent = documentMeta(featured);
   const anchor = featured.blocks?.find(b => b.id === featured.readingState?.position?.blockId);
-  $('#resume-position').textContent = (featured.lastOpenedAt ? '上次读到 · ' : '') + [anchor?.section, readingPosition(featured)].filter(Boolean).join(' · ');
+  const page = featured.readingState?.position?.page;
+  const outline = featured.outlineState?.entries?.length ? featured.outlineState.entries : featured.outline;
+  const chapter = space === 'study' && page && featured.type === 'pdf'
+    ? outline?.findLast(entry => entry.page <= page)?.title : '';
+  $('#resume-position').textContent = (featured.lastOpenedAt ? '上次读到 · ' : '') + [chapter || anchor?.section, readingPosition(featured)].filter(Boolean).join(' · ');
   $('.resume-action').firstChild.textContent = featured.lastOpenedAt ? '继续阅读' : '进入阅读';
   $('#resume-meta').textContent = documentMeta(featured) + (featured.category ? ' / ' + featured.category : ' / 本机文档');
   $('#resume-thumbnail').innerHTML = coverHtml(featured);
@@ -362,6 +526,7 @@ function renderFeatured(filtered, direction = 0) {
 }
 
 function updateCounts() {
+  $('#desk-count').textContent = extracts.length;
   $('#notes-count').textContent = records.length;
   $('#terms-count').textContent = records.filter(r => r.starred).length;
   const count = records.filter(r => r.docId === active?.id).length;
@@ -369,7 +534,8 @@ function updateCounts() {
 }
 
 function renderLibrary() {
-  if (!db || !active) return;
+  if (!library) return;
+  $('#library-view').classList.toggle('vacant', !documents.length);
   const previousCategory = $('#category-list .active')?.getBoundingClientRect();
   const focusedCategory = document.activeElement?.dataset.libraryFilter;
   $('#document-switch').innerHTML = documents.map(doc => `<option value="${escape(doc.id)}" ${doc.id === active?.id ? 'selected' : ''}>${escape(doc.title)}${doc.type !== 'sample' ? ' · ' + doc.type.toUpperCase() : ''}</option>`).join('');
@@ -381,9 +547,11 @@ function renderLibrary() {
   $('#category-list').innerHTML = `<button class="nav-item" data-library-filter="all">所有文档</button><button class="nav-item" data-library-filter="recent">最近阅读</button>` + names.map(name => `<button class="nav-item" data-library-filter="${escape('category:' + name)}"><span>${escape(name)}</span></button>`).join('') + `<button class="nav-item" data-library-filter="uncategorized">未分类</button><button class="nav-item category-add" data-action="new-category" aria-label="新建分类" title="新建分类">${icon('plus')}</button>`;
   const filtered = filterDocuments(documents, libraryState.filter, libraryState.query);
   $('#library-count').textContent = `${filtered.length} 份文档`;
+  $('#space-hint').textContent = spaces[space].hint;
   $('#library-empty').classList.toggle('hidden', !!filtered.length);
   $('#library-empty').textContent = libraryState.query ? '没有找到匹配的文档。' : libraryState.filter === 'recent' ? '打开文档后，会在这里保留阅读位置。' : '这个分类还没有文档，可以在文档列表中调整分类。';
-  $('#document-list').innerHTML = filtered.map(doc => `<div class="library-document-row"><button class="library-document-open" data-document="${escape(doc.id)}"><span class="document-glyph" aria-hidden="true" data-format="${escape(doc.type)}">${icon(['ppt', 'pptx'].includes(doc.type) ? 'slides' : doc.type === 'pdf' ? 'pdf' : 'file')}</span><span class="library-document-copy"><span class="library-document-title">${escape(doc.title)}</span><span class="library-document-meta">${escape(documentMeta(doc) + (doc.category ? ' · ' + doc.category : ''))}</span></span></button><span class="library-document-position">${escape(readingPosition(doc))}</span><div class="document-row-actions"><button class="icon-button document-more" popovertarget="doc-menu-${escape(doc.id)}" aria-label="${escape(doc.title)} 的更多操作">${icon('more')}</button><div id="doc-menu-${escape(doc.id)}" class="document-menu" popover="auto"><button data-document="${escape(doc.id)}">${icon('open-book')}打开阅读</button><label class="menu-category">分类<select class="document-category" data-category-document="${escape(doc.id)}" aria-label="${escape(doc.title)} 的分类"><option value="">未分类</option>${names.map(name => `<option value="${escape(name)}" ${name === doc.category ? 'selected' : ''}>${escape(name)}</option>`).join('')}</select></label>${doc.type !== 'sample' ? `<button class="menu-danger" data-delete-document="${escape(doc.id)}">${icon('trash')}移除文档</button>` : ''}</div></div></div>`).join('');
+  if (!documents.length) renderVacantLibrary();
+  $('#document-list').innerHTML = filtered.map(doc => `<div class="library-document-row"><button class="library-document-open" data-document="${escape(doc.id)}"><span class="document-glyph" aria-hidden="true" data-format="${escape(doc.type)}">${icon(['ppt', 'pptx'].includes(doc.type) ? 'slides' : doc.type === 'pdf' ? 'pdf' : 'file')}</span><span class="library-document-copy"><span class="library-document-title">${escape(doc.title)}</span><span class="library-document-meta">${escape(documentMeta(doc) + (doc.category ? ' · ' + doc.category : ''))}</span></span></button><span class="library-document-position">${escape(readingPosition(doc))}</span><div class="document-row-actions"><button class="icon-button document-more" popovertarget="doc-menu-${escape(doc.id)}" aria-label="${escape(doc.title)} 的更多操作">${icon('more')}</button><div id="doc-menu-${escape(doc.id)}" class="document-menu" popover="auto"><button data-document="${escape(doc.id)}">${icon('open-book')}打开阅读</button><label class="menu-category">分类<select class="document-category" data-category-document="${escape(doc.id)}" aria-label="${escape(doc.title)} 的分类"><option value="">未分类</option>${names.map(name => `<option value="${escape(name)}" ${name === doc.category ? 'selected' : ''}>${escape(name)}</option>`).join('')}</select></label>${doc.type !== 'sample' ? spaceMenu(doc) : ''}${doc.type !== 'sample' ? `<button class="menu-danger" data-delete-document="${escape(doc.id)}">${icon('trash')}移除文档</button>` : ''}</div></div></div>`).join('');
   $$('.document-glyph').forEach((element, index) => { element.innerHTML = coverHtml(filtered[index]); });
   const single = filtered.length === 1 && documents.length === 1 && !libraryState.query && libraryState.filter === 'all';
   $('#library-view').classList.toggle('single-document', single);
@@ -409,7 +577,7 @@ function updateLibraryNavigation(previous) {
   const after = selected.getBoundingClientRect();
   if (previous?.width && previous.left !== after.left) move(indicator, [{ transform: `translateX(${previous.left - after.left}px) scaleX(${previous.width / after.width})` }, { transform: 'none' }], 200);
 }
-function persistLibrary() { try { localStorage.setItem(storagePrefix + '-library', JSON.stringify(libraryState)); } catch { /* Search remains available. */ } }
+function persistLibrary() { try { localStorage.setItem(spaceKey('library'), JSON.stringify(libraryState)); } catch { /* Search remains available. */ } }
 function readingPositionSnapshot() {
   if (readingTools?.focus?.position) return structuredClone(readingTools.focus.position);
   const scroll = $('#reading-scroll'), top = scroll.getBoundingClientRect().top;
@@ -461,12 +629,14 @@ function rememberReader(persist = true) {
   const position = readingPositionSnapshot(), selected = selection ? { ...selection } : null;
   if (selected) delete selected.image;
   const max = $('#reading-scroll').scrollHeight - $('#reading-scroll').clientHeight;
-  active.readingState = { id: active.id, lastOpenedAt: active.lastOpenedAt, ...position, progress: max > 0 ? Math.max(0, Math.min(1, position.scrollTop / max)) : 1, selected, quotes: readingTools?.snapshot() || [], recordId: currentRecord?.id, pdfMode, pdfZoom, pdfPageLayout, pdfSpreadFit, originalPages: [...originalPages], slideMode, slideZoom, selectMode, focused: workspaceLayout?.getState().focused || false, draft: $('#question').value };
+  active.readingState = { id: active.id, lastOpenedAt: active.lastOpenedAt, ...position, progress: max > 0 ? Math.max(0, Math.min(1, position.scrollTop / max)) : 1, selected, quotes: readingTools?.snapshot() || [], recordId: currentRecord?.id, pdfMode, pdfZoom, pdfPageLayout, pdfSpreadFit, originalPages: [...originalPages], slideMode, slideZoom, selectMode, pressMode: space === 'press' ? pressMode : undefined, focused: workspaceLayout?.getState().focused || false, draft: $('#question').value };
   readerSessions.set(active.id, { selection, currentRecord, history: [...history], panel, previewExpanded, assistantScroll: $('#assistant-body').scrollTop });
   if (persist) storage('readingStates', 'put', active.readingState).catch(() => toast('阅读位置未能保存，请检查浏览器存储空间。'));
 }
 function navigateView(next) {
+  if (next === 'desk' && !spaces[space].desk) return;
   if (next === view) return;
+  if (next === 'desk' || view === 'desk') $('#record-search').value = '';
   if (view === 'library') { libraryState.scrollTop = $('#library-view').scrollTop; persistLibrary(); }
   const returning = next === 'library' && view === 'reader';
   const transfer = returning ? captureTransfer($('#document-content .document-header') || $('#document-content h1')) : () => {};
@@ -534,6 +704,128 @@ function readingTitle(doc) {
   return `<h1 data-script="han">${titleMarkup(doc.title)}</h1>`;
 }
 
+// PDF source marks are part of the document, independent of editable reading marks.
+function markedPdfText(text, start, markup) {
+  const marks = markup.filter(m => m.end > start && m.start < start + text.length);
+  if (!marks.length) return escape(text);
+  const stops = new Set([0, text.length]);
+  for (const m of marks) {
+    stops.add(Math.max(m.start - start, 0));
+    stops.add(Math.min(m.end - start, text.length));
+  }
+  let html = '', from = 0;
+  for (const to of [...stops].sort((a,b) => a - b)) {
+    if (!to) continue;
+    let part = escape(text.slice(from, to));
+    for (const m of marks) {
+      if (m.end <= from + start || m.start >= to + start) continue;
+      const kind = m.kind === 'underline' ? 'underline' : 'highlight';
+      const color = /^#[a-f0-9]{6}$/i.test(m.color) ? ` style="--source-color:${m.color}"` : '';
+      part = `<span class="pdf-source-${kind}"${color}>${part}</span>`;
+    }
+    html += part; from = to;
+  }
+  return html;
+}
+
+function rereadMode() {
+  return space === 'press' && pdfMode === 'reflow' && !isPresentation() ? pressMode : 'normal';
+}
+
+function syncReread() {
+  const control = $('#press-reread');
+  control.hidden = space !== 'press' || pdfMode !== 'reflow' || isPresentation();
+  control.value = pressMode;
+  $('#document-content').dataset.reread = rereadMode();
+}
+
+$('#press-reread').addEventListener('change', event => {
+  const position = readingPositionSnapshot(), doc = active;
+  closeTermPeek();
+  pressMode = event.target.value;
+  syncReread();
+  textHighlights.paint();
+  fillVocabularyGlosses();
+  requestAnimationFrame(() => {
+    if (view !== 'reader' || active !== doc) return;
+    restoreReadingPosition(position);
+    requestAnimationFrame(() => { if (active === doc) rememberReader(); });
+  });
+});
+
+function updatePressStats() {
+  const root = $('#press-stats');
+  if (!root || space !== 'press') return;
+  const stats = readingStats(active.blocks, pressIndex, vocabulary);
+  root.hidden = !stats.total;
+  if (!stats.total) return;
+  const percent = (100 * stats.covered / stats.distinct).toFixed(1);
+  root.innerHTML = `<button type="button" data-action="press-stats" aria-expanded="false" aria-controls="press-coverage">${stats.total.toLocaleString('en')} 词 · 命中词库 ${stats.matches} 项</button>`;
+  let detail = $('#press-coverage');
+  if (!detail) {
+    detail = document.createElement('div');
+    detail.id = 'press-coverage';
+    detail.hidden = true;
+    root.parentElement.append(detail);
+  }
+  root.firstChild.setAttribute('aria-expanded', String(!detail.hidden));
+  detail.innerHTML = `<strong>平均每句 ${stats.average} 词${stats.long ? `　·　25 词及以上的句子占 ${Math.round(100 * stats.long / stats.count)}%` : ''}　·　词库覆盖 ${percent}%</strong>
+    <span>合并词形后，本文 ${stats.distinct} 个不同单词中有 ${stats.covered} 个已收藏。搭配单独计入命中项，覆盖率仅反映收藏记录。</span>`;
+}
+
+// The hint is CSS-generated so copy, selection, quote anchors and AI prompts
+// always see the source text, even with interlinear glosses enabled.
+function sentenceHtml(text, start, block) {
+  const slice = (a,b) => active.type === 'pdf' && start >= 0 && block.markup?.length
+    ? markedPdfText(text.slice(a,b), start + a, block.markup) : annotateTerms(text.slice(a,b));
+  if (space !== 'press' || !vocabulary.entries.size) return slice(0);
+  let html = '', cursor = 0;
+  for (const hit of vocabularyHits(text, pressIndex, vocabulary)) {
+    const source = { docId:active.id, blockId:block.id, offset:start + hit.start };
+    const hint = readingHint(text, hit, source, pressIndex) || glossCache.get(hit.key) || '';
+    html += slice(cursor, hit.start) + `<span class="press-hit" data-key="${escape(hit.key)}" data-gloss="${escape(hint)}">${slice(hit.start, hit.end)}</span>`;
+    cursor = hit.end;
+  }
+  return html + slice(cursor);
+}
+
+async function fillVocabularyGlosses() {
+  if (rereadMode() !== 'assist') return;
+  const pending = new Map(), doc = active, snapshot = vocabulary;
+  for (const node of $$('#document-content .press-hit[data-gloss=""]')) {
+    const key = node.dataset.key;
+    if (!pending.has(key)) pending.set(key, []);
+    pending.get(key).push(node);
+  }
+  // Group lookups by shard. Importing highlights alone never loads the dictionary.
+  for (const key of [...pending.keys()].sort()) {
+    if (active !== doc || vocabulary !== snapshot || rereadMode() !== 'assist') return;
+    if (!glossCache.has(key)) {
+      try { glossCache.set(key, shortGloss((await readingLookup(key, pressIndex))?.value)); }
+      catch { continue; }
+    }
+    for (const node of pending.get(key)) if (node.isConnected) node.dataset.gloss = glossCache.get(key);
+  }
+}
+
+function refreshVocabulary() {
+  if (space !== 'press') return;
+  vocabulary = vocabularyFor(extracts, pressIndex);
+  if (!active || active.id !== readerDocumentId || pdfMode !== 'reflow' || isPresentation()) return;
+  const blocks = new Map(active.blocks.map(block => [block.id, block]));
+  const position = view === 'reader' && readingPositionSnapshot();
+  for (const node of $$('#document-content .document-paragraph[data-block]')) {
+    const block = blocks.get(node.dataset.block);
+    if (!block) continue;
+    const html = readingSentences(block);
+    if (html !== node.innerHTML) node.innerHTML = html;
+  }
+  updatePressStats();
+  fillVocabularyGlosses();
+  textHighlights.schedule();
+  if (position) restoreReadingPosition(position);
+}
+
 function readingSentences(block) {
   const segments = sentenceSegments(block);
   let end = 0;
@@ -544,7 +836,8 @@ function readingSentences(block) {
       gap = '<span class="sentence-join"> </span>';
     }
     if (start >= 0) end = start + text.length;
-    return gap + `<span data-sentence="${escape(id)}">${annotateTerms(text)}</span>`;
+    const html = sentenceHtml(text, start, block);
+    return gap + `<span data-sentence="${escape(id)}">${html}</span>`;
   }).join('');
 }
 
@@ -576,6 +869,7 @@ function articleHtml(size, page, blockMap) {
 }
 
 function renderText() {
+  if (space === 'press') vocabulary = vocabularyFor(extracts, pressIndex);
   let lastSection = null;
   let body = '';
   const sections = [];
@@ -626,13 +920,15 @@ function renderText() {
   const chars = active.blocks.reduce((n, b) => n + b.text.length, 0);
   const minutes = Math.max(1, Math.ceil(chars / 950));
   $('#document-content').className = 'document-content';
-  $('#document-content').innerHTML = `<div class="document-kicker"><span class="doc-type-pill">${active.type === 'sample' ? '教学示例' : escape(active.type.toUpperCase())}</span><span>在原文里理解与提问</span></div>${readingTitle(active)}${active.subtitle ? `<p class="document-subtitle">${escape(active.subtitle)}</p>` : ''}<div class="document-byline"><span>${icon('file')}${escape(active.author || (active.type === 'docx' ? 'Word 正文 · 流式阅读' : '本地文档'))}</span><span>${icon('clock')}约 ${minutes} 分钟</span>${active.pages ? `<span>${active.pages} 页</span>` : ''}</div><div class="reading-hint">${icon('sparkles')}点击词语查看解释，或选中一句话对原文提问。</div>${body}`;
+  $('#document-content').innerHTML = `<div class="document-kicker"><span class="doc-type-pill">${active.type === 'sample' ? '教学示例' : escape(active.type.toUpperCase())}</span><span>在原文里理解与提问</span></div>${readingTitle(active)}${active.subtitle ? `<p class="document-subtitle">${escape(active.subtitle)}</p>` : ''}<div class="document-byline"><span>${icon('file')}${escape(active.author || (active.type === 'docx' ? 'Word 正文 · 流式阅读' : '本地文档'))}</span><span>${icon('clock')}约 ${minutes} 分钟</span>${space === 'press' ? '<span id="press-stats"></span>' : ''}${active.pages ? `<span>${active.pages} 页</span>` : ''}</div><div class="reading-hint">${icon('sparkles')}点击词语查看解释，或选中一句话对原文提问。</div>${body}`;
+  updatePressStats();
+  fillVocabularyGlosses();
   updateChapterMarker();
   $('#document-content').dataset.format = active.type;
   // Keep a long filename out of the way when the first page has its own title.
   const opening = active.type === 'pdf' && !originalPages.has(1) && active.pageSizes?.[0]?.parts;
   $('#document-content').classList.toggle('has-page-title', !!opening &&
-    ['title', 'heading'].includes(opening.find(p => !['folio', 'caption', 'rule'].includes(p.kind))?.kind));
+    ['title', 'heading'].includes(opening.find(p => !['print', 'folio', 'caption', 'rule'].includes(p.kind))?.kind));
 }
 
 async function renderReflow() {
@@ -875,6 +1171,25 @@ function markPdfRendered(element, total) {
   }
 }
 
+// Only blend monochrome paper/ink. Photographs and coloured diagrams keep
+// their original colours, including in dark mode.
+function isMonochromePaper(canvas) {
+  const sample = document.createElement('canvas');
+  sample.width = sample.height = 160;
+  const ctx = sample.getContext('2d');
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(canvas, 0, 0, sample.width, sample.height);
+  const data = ctx.getImageData(0, 0, sample.width, sample.height).data;
+  let white = 0, midtone = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    const r = data[i], g = data[i + 1], b = data[i + 2];
+    if (Math.max(r,g,b) - Math.min(r,g,b) > 12) return false;
+    if (r > 244) white++;
+    else if (r > 48) midtone++;
+  }
+  return white > sample.width * sample.height * .75 && midtone < sample.width * sample.height * .08;
+}
+
 async function renderPdfPage(element, pdf = livePdf, generation = renderingGeneration, redraw = false) {
   if (!pdf || (element.dataset.rendered && !redraw) || element.dataset.rendering) return;
   element.dataset.rendering = 'true';
@@ -926,6 +1241,9 @@ async function renderPdfPage(element, pdf = livePdf, generation = renderingGener
     const textContent = await page.getTextContent();
     const textLayer = new library.TextLayer({ textContentSource: textContent, container: layer, viewport });
     await textLayer.render();
+    if (element.closest('.reflow-sheet') && !originalPages.has(page.pageNumber)) {
+      element.classList.toggle('pdf-paper-ink', isMonochromePaper(canvas));
+    }
     const runs = textContent.items.filter(item => typeof item.str === 'string');
     for (let i = 1; i < textLayer.textDivs.length; i++) {
       if (joinedPdfWord(runs[i - 1], runs[i])) joinedPdfSpans.add(textLayer.textDivs[i]);
@@ -1022,6 +1340,7 @@ function clearSelection() {
 }
 
 async function openDocument(id, restorePosition = true, source = null) {
+  if (!documents.some(doc => doc.id === id) || switching) return;
   const transfer = view === 'library' ? captureTransfer(source || $('#resume-thumbnail .document-cover')) : () => {};
   featuredDocumentId = id;
   if (view === 'library') { libraryState.scrollTop = $('#library-view').scrollTop; persistLibrary(); }
@@ -1057,6 +1376,8 @@ async function openDocument(id, restorePosition = true, source = null) {
   pdfSpreadFit = saved?.pdfSpreadFit === 'page' ? 'page' : 'width';
   slideMode = saved?.slideMode === 'text' ? 'text' : 'region'; slideZoom = Math.max(.6, Math.min(1.6, saved?.slideZoom || 1));
   selectMode = saved?.selectMode === 'sentence' ? 'sentence' : 'word';
+  pressMode = space === 'press' && ['words','clean','assist'].includes(saved?.pressMode) ? saved.pressMode : 'normal';
+  syncReread();
   active.lastOpenedAt = Date.now();
   view = 'reader';
   outlineSidebar?.show();
@@ -1103,7 +1424,7 @@ async function openDocument(id, restorePosition = true, source = null) {
   $('#source-format').textContent = active.type === 'sample' ? '原创教学示例' : active.type.toUpperCase() + (isPresentation() ? ' · ' + (active.renderer || '原版') : ' · 原文');
   $('#breadcrumb-title').textContent = active.title;
   $('#doc-meta').textContent = isPresentation() ? `${active.pages} 张幻灯片 · ${active.renderer || '演示文稿'} 原版` : active.type === 'sample' ? '原创教学示例 · 可点击标记术语' : active.type === 'pdf' ? `${active.pages} 页 PDF · 本地解析` : active.type === 'docx' ? 'Word 正文 · 本地解析' : '文本 · 本地保存';
-  try { localStorage.setItem(storagePrefix + '-active', active.id); } catch { /* Nonessential preference. */ }
+  try { localStorage.setItem(spaceKey('active'), active.id); } catch { /* Nonessential preference. */ }
   requestAnimationFrame(() => { if (generation !== openGeneration) return; restoreReadingPosition(saved || { scrollTop: restorePosition ? active.scrollTop || 0 : 0 }); $('#assistant-body').scrollTop = session?.assistantScroll || 0; requestAnimationFrame(() => rememberReader()); });
   if (previousDocument && previousDocument !== active.id) revealSurface($('#document-content'));
   transfer($('#document-content .pdf-page, #document-content .slide-canvas') || $('#document-content'));
@@ -1127,16 +1448,16 @@ function updateView() {
   $('#library-view').classList.toggle('hidden', view !== 'library');
   $('#reader-view').classList.toggle('hidden', view !== 'reader');
   $('#reader-workspace').classList.toggle('hidden', view !== 'reader');
-  $('#collection-view').classList.toggle('hidden', !['notes', 'terms'].includes(view));
+  $('#collection-view').classList.toggle('hidden', !['notes', 'terms', 'desk'].includes(view));
   $$('[data-view]').forEach(b => {
     const current = b.dataset.view === view || (view === 'reader' && b.closest('.folio-rail') && b.dataset.view === 'library');
     b.classList.toggle('active', current);
     if (current) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
   });
   updateLibraryNavigation(); workspaceLayout?.refresh();
-  $('#view-label').textContent = view === 'library' ? '本机阅读空间' : view === 'reader' ? '' : view === 'notes' ? '阅读记录' : '我的术语本';
+  $('#view-label').textContent = view === 'desk' ? spaces[space].desk : view === 'library' ? '文档库' : view === 'reader' ? '' : view === 'notes' ? '阅读记录' : '我的术语本';
   $('#breadcrumb-title').textContent = view === 'reader' ? active?.title || '' : '我的阅读空间';
-  document.title = view === 'reader' ? `${active?.title || '阅读'} · Clever Read` : `${view === 'library' ? '文档库' : $('#view-label').textContent} · Clever Read`;
+  document.title = `${view === 'reader' ? active?.title || '阅读' : $('#view-label').textContent} · ${spaces[space].name} · Clever Read`;
   if (view !== 'reader') { $('#selection-tools').classList.add('hidden'); if (view !== 'library') renderCollection(); }
 }
 
@@ -1178,7 +1499,7 @@ function renderAssistantContent() {
     renderLiveTurn();
     return;
   }
-  if (failedRequest?.docId === active?.id) {
+  if (failedRequest && failedRequest.docId === active?.id) {
     if (currentRecord) renderAnswer(currentRecord); else target.innerHTML = quoteHtml(selection);
     target.insertAdjacentHTML('beforeend', `<div class="error-state" role="alert"><h2>暂时无法完成解读</h2>${escape(failedRequest.message)}<br><button data-action="retry-answer">重试</button><button data-action="models">检查模型连接</button></div>`);
     return;
@@ -1240,7 +1561,7 @@ async function searchDocument(query) {
   const pending = storage('records','put',record);
   records.unshift(record); searchRecord = record; updateCounts(); renderAssistant(); $('#assistant-body').scrollTop = 0;
   try { await pending; } catch {
-    records = records.filter(r => r.id !== record.id);
+    removeRow(shelfFor(record.docId).records, record.id);
     updateCounts(); toast('本机存储未能保存这条检索记录。');
   }
 }
@@ -1308,8 +1629,88 @@ function positionTermPeek() {
   peek.style.left = Math.max(12, Math.min(left, innerWidth - peek.offsetWidth - 12)) + 'px'; peek.style.top = Math.min(top, innerHeight - peek.offsetHeight - 12) + 'px';
   peek.style.transformOrigin = `${Math.max(10, Math.min(peek.offsetWidth - 10, rect.left - parseFloat(peek.style.left) + Math.min(rect.width / 2, 24)))}px ${below ? '0' : '100%'} `;
 }
+async function lookupPress(state) {
+  const text = state.selected.text;
+  state.word = isWord(text);
+  state.reading = true;
+  state.contexts = [pressContext(active, state.selected)];
+  renderTermPeek();
+  try {
+    state.entry = await readingLookup(text, pressIndex);
+    if (state !== termPeek) return;
+    if (!state.entry && !state.word && /[a-z]/i.test(text)) {
+      state.translation = await offlineTranslation(text);
+    }
+  } catch (error) {
+    state.offlineError = state.word ? '本机词典暂不可用。' : text.length > 650 ? error.message : '本机翻译暂不可用，可手动查看 AI 译文。';
+  } finally {
+    state.reading = false;
+    if (state === termPeek) renderTermPeek();
+  }
+}
+
+function markedSentence(sentence, word, offset) {
+  const at = Number.isInteger(offset) && offset >= 0 && sentence.startsWith(word, offset) ? offset : sentence.indexOf(word);
+  return at < 0 ? escape(sentence) : escape(sentence.slice(0,at)) + '<mark>' + escape(word) + '</mark>' + escape(sentence.slice(at+word.length));
+}
+
+function priorContexts(selected, open) {
+  const rows = vocabulary.entries.get(headword(selected.text, pressIndex)) || [];
+  const prior = encounters(rows, active.id, selected);
+  if (!prior.length) return '';
+  return `<details class="press-encounters" ${open ? 'open' : ''}>
+    <summary>曾在 ${new Set(prior.map(i => i.docId)).size} 篇文章中收藏 · ${prior.length} 处</summary>
+    <div>${prior.map(item => {
+      const source = [item.docTitle, item.location].filter(Boolean).join(' · ');
+      return `<article>${documents.some(d => d.id === item.docId)
+        ? `<button data-desk-action="source" data-item="${escape(item.id)}" title="回到原文">${escape(source)} ↗</button>`
+        : `<small>${escape(source)} · 原文已移除</small>`}
+        <p class="desk-context" lang="en">${markedSentence(item.context, item.text, item.contextOffset)}</p>
+        ${item.notes.press ? `<small>${escape(briefExplanation(item.notes.press, 70))}</small>` : ''}</article>`;
+    }).join('')}</div></details>`;
+}
+
+function renderPressPeek(state) {
+  const peek = $('#term-peek'), { selected, result, entry, translation, error, pending, reading } = state;
+  const term = selected.text, passage = state.contexts[0];
+  const label = state.word || entry ? '本机词典' : '本机译文';
+  const rows = state.showFull && entry?.full || entry?.rows;
+  const local = entry ? `<dl>${rows.map(row => `<div><dt>${escape(row.pos)}</dt><dd>${escape(row.meaning)}</dd></div>`).join('')}</dl>` :
+    `<p class="press-translation">${escape(translation || (reading ? state.word ? '查词中…' : '正在本机翻译…' : state.offlineError || '词典未收录，可用 AI 结合原文判断。'))}</p>`;
+  const scope = passage.count === 1 ? '所在句' : `共 ${passage.count} 句`;
+  const canExpand = result && !pending && !passage.wide && pressContext(active, selected, true).text !== passage.text;
+  const showPreview = peek.querySelector('.press-scope[open]') && peek.dataset.text === term;
+  const prior = priorContexts(selected, peek.querySelector('.press-encounters[open]') && peek.dataset.text === term);
+  const other = state.other?.selected.text;
+  const alternate = other ? `<button type="button" class="term-peek-label" data-action="press-alternative" title="${escape(other)}">${state.word ? '查搭配' : '只查 ' + escape(briefExplanation(other, 14))}</button>` : '';
+  const focus = peek.contains(document.activeElement) ? document.activeElement.dataset.action : '';
+  const busy = pending || reading;
+  const enabled = term.length <= 1200;
+  const ai = pending || result || error ? `<div class="press-sense"><small>${result?.cached ? 'AI · 本机缓存' : 'AI 语境释义'}</small><div class="term-peek-copy">${escape(error || result?.brief || result?.summary || '正在结合原文判断…')}</div></div>` : '';
+  peek.dataset.text = term;
+  peek.innerHTML = `<div class="term-peek-heading">
+    <strong lang="en" class="${state.word ? '' : 'press-phrase'}">${escape(briefExplanation(term, 65))}${entry?.lemma ? ` <span class="press-lemma" title="原形">← ${escape(entry.lemma)}</span>` : ''}</strong>
+    ${alternate}${entry?.full ? `<button class="term-peek-label" data-action="more-senses" aria-expanded="${!!state.showFull}">${state.showFull ? '简明释义' : '更多释义'}</button>` : alternate ? '' : `<span class="term-peek-label">${label}</span>`}<button class="icon-button" data-action="close-peek" aria-label="关闭词义与译文">${icon('close')}</button></div>
+    ${local}${ai}${prior}
+    ${enabled ? `<details class="press-scope" ${showPreview ? 'open' : ''}><summary>AI 范围　${scope} · ${passage.text.length} 字符</summary>
+      <p lang="en">${markedSentence(passage.text, term, passage.focus)}</p></details>` : '<small>选区较长，请选取其中一句查看语境释义。</small>'}
+    <div class="term-peek-actions">
+      ${!result && enabled ? `<button data-action="press-ai" ${busy ? 'disabled' : ''}>${error ? '重试' : state.word || entry ? 'AI 语境释义' : 'AI 语境翻译'}</button>` : ''}
+      ${canExpand ? '<button data-action="press-ai" data-wide="yes">扩大语境</button>' : ''}
+      ${enabled ? `<button data-action="ask-focus" ${busy ? 'disabled' : ''}>追问</button>` : ''}
+      <button data-action="extract" ${busy ? 'disabled' : ''}>${icon('bookmark')}加入词库</button>
+      ${state.range ? '<button data-action="peek-tools">标注</button>' : ''}
+    </div>`;
+  for (const detail of peek.querySelectorAll('details')) detail.addEventListener('toggle', () => { if (termPeek === state) positionTermPeek(); });
+  peek.setAttribute('aria-busy', String(busy));
+  peek.classList.remove('hidden');
+  positionTermPeek();
+  if (focus) peek.querySelector(`[data-action="${focus}"]`)?.focus({ preventScroll:true });
+}
+
 function renderTermPeek() {
   if (!termPeekRange || !termPeek || view !== 'reader') return;
+  if (space === 'press') return renderPressPeek(termPeek);
   const peek = $('#term-peek'), entering = peek.classList.contains('hidden');
   const { selected, result, pending, error } = termPeek;
   const focusedAction = peek.contains(document.activeElement) ? document.activeElement.dataset.action : '';
@@ -1317,6 +1718,7 @@ function renderTermPeek() {
   const label = pending ? '生成中…' : error ? '未完成' : result?.cached ? '本机缓存' : result?.mode === 'model' ? '语境释义' : unknown ? '未收录' : '内置词典';
   const copy = result?.brief || result?.summary;
   peek.innerHTML = `<div class="term-peek-heading"><strong>${escape(briefExplanation(selected.text, 90))}</strong><span class="term-peek-label">${label}</span>${result?.cached ? `<button class="icon-button" data-action="retry-peek" aria-label="重新生成短释义" title="重新生成短释义">${icon('refresh')}</button>` : ''}<button class="icon-button" data-action="close-peek" aria-label="关闭选区解释">${icon('close')}</button></div><div class="term-peek-copy">${escape(error || (copy ? briefExplanation(copy) : pending ? '正在结合语境解读…' : ''))}</div><div class="term-peek-actions">${error ? '<button data-action="retry-peek">重试</button><button data-action="models">模型连接</button>' : unknown ? '<button data-action="models">连接模型解释' + icon('arrow-right') + '</button><button data-action="peek-detail">查看原文</button>' : '<button data-action="peek-detail">继续解读' + icon('arrow-right') + '</button><button data-action="ask-focus">' + (modelReady() ? '追问' : '检索原文') + '</button>'}${active.type === 'pdf' ? '<button data-action="peek-tools">选区工具</button>' : ''}</div>`;
+  if (spaces[space].add) $('.term-peek-actions').insertAdjacentHTML('afterbegin', `<button data-action="extract">${spaces[space].add}</button>`);
   if (hanCharacter.test(selected.text)) $('.term-peek-heading strong').dataset.script = 'han';
   peek.setAttribute('aria-busy', String(pending));
   peek.classList.remove('hidden'); positionTermPeek();
@@ -1341,7 +1743,316 @@ function recordRow(record) {
   return `<button type="button" class="folio-row" data-record="${escape(record.id)}"><span><strong>${escape(recordTitle(record))}</strong><small>${escape([type,record.docTitle,sourceLocation(record,block)].filter(Boolean).join(' · '))}</small></span>${icon('arrow-right')}</button>`;
 }
 
+function bookOptions(selected) {
+  return books.map(b => `<option value="${escape(b.id)}" ${b.id === selected ? 'selected' : ''}>${escape(b.name)}</option>`).join('');
+}
+const bookTitle = id => books.find(book => book.id === id)?.name || defaultBook.name;
+function chooseBook(id) {
+  activeBook = id; deskScope = ''; reviewFilter = false; $('#record-search').value = '';
+  renderDesk();
+}
+function newBook(value) {
+  return { id: crypto.randomUUID(), name: checkBookName(books, value), createdAt: Date.now() };
+}
+
+// Catalog changes and their entries are committed together. A deleted book's
+// entries (including those temporarily in another space) return to the inbox.
+function writeBook(book, items, remove = false) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(['wordBooks', 'extracts'], 'readwrite');
+    tx.oncomplete = resolve;
+    tx.onabort = () => reject(tx.error || new Error('词库保存失败。'));
+    if (remove) tx.objectStore('wordBooks').delete(book.id);
+    else tx.objectStore('wordBooks').put(book);
+    for (const entry of items) tx.objectStore('extracts').put(entry);
+  });
+}
+
+async function manageBook(action) {
+  const current = books.find(book => book.id === activeBook);
+  if (action !== 'new-book' && (!current || current === defaultBook)) return;
+  if (action === 'remove-book') {
+    if (!await confirmRemoval(`移除「${current.name}」？`, '词条、原句和标注都会移至默认词库。', '移除词库')) return;
+    const items = Object.values(library.shelves).flatMap(s => s.extracts).filter(i => bookId(i) === current.id);
+    await writeBook(current, items.map(i => ({ ...i, bookId: defaultBook.id })), true);
+    items.forEach(i => { i.bookId = defaultBook.id; });
+    removeRow(books, current.id); chooseBook(defaultBook.id); return;
+  }
+  editingBook = action === 'rename-book' ? current.id : '';
+  $('#book-error').textContent = '';
+  $('#book-title').textContent = editingBook ? '重命名词库' : '新建词库';
+  $('#book-name').value = editingBook ? current.name : '';
+  openDialog($('#book-dialog')); $('#book-name').focus();
+}
+
+$('#book-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const submit = $('#book-form [type=submit]');
+  if (submit.disabled) return;
+  submit.disabled = true;
+  try {
+    const name = checkBookName(books, $('#book-name').value, editingBook);
+    const old = books.find(b => b.id === editingBook);
+    const book = old ? { ...old, name } : newBook(name);
+    await storage('wordBooks', 'put', book);
+    if (old) old.name = name; else books.push(book);
+    await closeDialog($('#book-dialog')); chooseBook(book.id);
+  } catch (error) { $('#book-error').textContent = error.message; }
+  finally { submit.disabled = false; }
+});
+$('#word-book').addEventListener('change', () => {
+  const create = $('#word-book').value === 'new';
+  $('#new-book-name').hidden = !create;
+  if (create) $('#new-book-name').focus();
+});
+
+function beginExtract(item) {
+  if (!spaces[space].add) return;
+  if (!item) {
+    const selected = termPeek?.selected || selection;
+    if (!selected || !active) return toast('先选中一段原文。');
+    const result = termPeek ? termPeek.result : currentRecord && sameTarget(currentRecord.selected,selected) ? currentRecord.result : null;
+    const definition = space === 'press' && result && (result.mode === 'model' || result.localKind === 'dictionary')
+      ? result.brief || result.summary : termPeek?.translation || termPeek?.entry?.value || '';
+    const range = termPeek?.range || selectionRange;
+    const block = range?.startContainer.parentElement?.closest('[data-block]');
+    let offset;
+    if (block && block.dataset.block === selected.blockId) {
+      const prefix = document.createRange();
+      prefix.selectNodeContents(block); prefix.setEnd(range.startContainer, range.startOffset);
+      offset = prefix.toString().length;
+    }
+    const chapter = selected.page && active.type === 'pdf'
+      ? outlineSidebar.entries().findLast(entry => entry.page <= selected.page)?.title : '';
+    item = makeExtract(active, { ...selected, offset: selected.offset ?? offset, chapter }, space, definition);
+    if (!item) return toast('请选择可提取的文字。');
+    const saved = extracts.find(row => extractKey(row) === extractKey(item));
+    if (space === 'press') {
+      item.bookId = activeBook || defaultBook.id;
+      item.anchors = textHighlights.capture(range);
+      item.dictionary = termPeek?.entry?.value || '';
+    }
+    if (saved) {
+      if (space === 'press' && definition && (!saved.notes.press || saved.notes.press === saved.dictionary)) {
+        item = { ...saved, dictionary: item.dictionary || saved.dictionary, anchors: saved.anchors || item.anchors, notes: { ...saved.notes, press: definition } };
+      } else item = saved;
+    }
+  }
+  pendingExtract = item;
+  closeTermPeek();
+  $('#selection-tools').classList.add('hidden');
+  $('#extract-title').textContent = space === 'press' ? (extracts.some(i => i.id === item.id) ? '编辑词条' : '加入词库') : spaces[space].desk;
+  $('#word-book-fields').hidden = space !== 'press';
+  if (space === 'press') {
+    $('#word-sentence').innerHTML = markedSentence(item.context, item.text, item.contextOffset);
+    $('#word-sentence').hidden = item.context === item.text;
+    $('#word-book').innerHTML = bookOptions(bookId(item)) + '<option value="new">＋ 新建词库…</option>';
+    $('#new-book-name').value = ''; $('#new-book-name').hidden = true;
+  }
+  $('#extract-text').textContent = item.text;
+  $('#extract-source').textContent = [item.docTitle, item.location].filter(Boolean).join(' · ');
+  $('#extract-label').textContent = space === 'press' ? '释义与笔记' : spaces[space].field;
+  $('#extract-note').placeholder = spaces[space].placeholder;
+  $('#extract-note').value = item.notes[space] || '';
+  openDialog($('#extract-dialog'));
+  $(space === 'press' ? '#word-book' : '#extract-note').focus();
+}
+
+$('#extract-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const submit = event.submitter || $('#extract-form [type="submit"]');
+  if (!pendingExtract || submit.disabled) return;
+  submit.disabled = true;
+  const item = { ...pendingExtract, notes: { ...pendingExtract.notes, [space]: $('#extract-note').value.trim() } };
+  try {
+    if (space === 'press') {
+      const selected = $('#word-book').value;
+      const book = selected === 'new' ? newBook($('#new-book-name').value) : null;
+      item.bookId = book?.id || selected;
+      if (book) { await writeBook(book, [item]); books.push(book); }
+      else await storage('extracts','put',item);
+      if (activeBook || book) activeBook = item.bookId;
+      textHighlights.schedule();
+    } else await storage('extracts','put',item);
+    const rows = shelfFor(item.docId).extracts;
+    const index = rows.findIndex(saved => saved.id === item.id);
+    if (index < 0) rows.unshift(item); else rows[index] = item;
+    if (rows === extracts) refreshVocabulary();
+    updateCounts();
+    if (view === 'desk') renderDesk();
+    await closeDialog($('#extract-dialog'));
+    toast(`已保存到「${space === 'press' ? bookTitle(item.bookId) : spaces[space].desk}」。`);
+  } catch (error) { $('#extract-source').textContent = error.message || '保存失败，请检查浏览器存储空间。'; }
+  finally { submit.disabled = false; }
+});
+
+$('#desk-tools').addEventListener('change', event => {
+  if (event.target.id === 'book-filter') {
+    chooseBook(event.target.value); $('#book-filter').focus({ preventScroll: true }); return;
+  }
+  if (event.target.id !== 'desk-filter') return;
+  deskScope = event.target.value;
+  renderDesk();
+  $('#desk-filter')?.focus({ preventScroll: true });
+});
+
+function deskItems(pendingOnly = reviewFilter) {
+  const needle = $('#record-search').value.trim().toLowerCase();
+  return extracts.filter(item => (space !== 'press' || !activeBook || bookId(item) === activeBook) && (!deskScope || item.docId === deskScope) && (!pendingOnly || !item.mastered) &&
+    [item.docTitle, item.text, item.context, item.location, space === 'press' ? headword(entryTerm(item, pressIndex), pressIndex) : '', ...Object.values(item.notes)].join(' ').toLowerCase().includes(needle));
+}
+
+function renderDesk() {
+  const groups = new Map(extracts.filter(item => space !== 'press' || !activeBook || bookId(item) === activeBook).map(item => [item.docId, item.docTitle]));
+  if (!groups.has(deskScope)) deskScope = '';
+  const config = spaces[space], matches = deskItems(false), review = space === 'press';
+  const pending = matches.filter(item => !item.mastered);
+  const items = reviewFilter ? pending : matches;
+  const filter = groups.size < 2 ? '' : `<select id="desk-filter" aria-label="筛选文档">
+    <option value="">全部文档</option>
+    ${Array.from(groups, ([key, title]) => `<option value="${escape(key)}" ${key === deskScope ? 'selected' : ''}>${escape(title)}</option>`).join('')}
+    </select>`;
+  $('#collection-title').textContent = config.desk;
+  $('#collection-description').textContent = config.guide;
+  const annotated = space === 'press' && documents.some(doc => doc.blocks.some(b => b.markup?.some(m => m.kind === 'highlight')));
+  const catalog = review ? `<div class="book-bar"><select id="book-filter" aria-label="选择词库"><option value="">全部词库</option>${bookOptions(activeBook)}</select>
+    <button data-desk-action="new-book">＋ 新建词库</button>${activeBook && activeBook !== defaultBook.id ? '<button data-desk-action="rename-book">重命名</button><button data-desk-action="remove-book">移除词库</button>' : ''}
+    ${annotated ? '<button data-desk-action="collect">收录 PDF 高亮</button>' : ''}</div>` : '';
+  const views = review ? `<div class="desk-views" role="group" aria-label="词库视图">
+    <button data-desk-action="words" aria-pressed="${deskView === 'words'}">单词视图</button>
+    <button data-desk-action="contexts" aria-pressed="${deskView === 'contexts'}">语境视图</button></div>` : '';
+  $('#desk-tools').innerHTML = `${catalog}${views}${filter}<span>共 ${matches.length} 条</span>${review ? `<button data-desk-action="pending" aria-pressed="${reviewFilter}">待复习 ${pending.length}</button>` : ''}`;
+  const renderItem = item => {
+    const source = [item.docTitle, item.location].filter(Boolean).join(' · ');
+    const action = (key,label) => `<button data-desk-action="${key}" data-item="${escape(item.id)}">${label}</button>`;
+    const note = Object.entries(item.notes).filter(([key,value]) => value && Object.hasOwn(spaces,key))
+      .map(([key,value]) => `<p class="desk-note"><small>${key === 'press' ? value === item.dictionary ? '词典义' : '释义与笔记' : spaces[key].field || '附注'}</small>${escape(value)}</p>`).join('');
+    const context = item.context !== item.text ? `<p class="desk-context" lang="en">${markedSentence(item.context, item.text, item.contextOffset)}</p>` : '';
+    return `<article class="desk-item"><header>${review ? escape(bookTitle(bookId(item))) + '　·　' : ''}${escape(source)}${review && item.mastered ? '<span>已掌握</span>' : ''}</header>
+      <h2>${escape(item.text)}</h2>
+      ${review ? `${context}<details><summary>查看释义</summary>${note || `<p class="desk-note" data-lookup="${escape(item.id)}">正在查词…</p>`}${action('master',item.mastered ? '再复习' : '已掌握')}</details>` : note}
+      <footer>${documents.some(d => d.id === item.docId) ? action('source','回到原文') : '<span>原文已移除</span>'}
+      ${action('edit','编辑')}${action('copy',review ? '复制' : '复制引文')}${action('remove','移除')}</footer></article>`;
+  };
+  const html = !review ? items.map(renderItem).join('') : groupedEntries(items, deskView, pressIndex, documents).map(group => {
+    const rows = group.rows.map(renderItem).join('');
+    if (deskView === 'contexts') return `<section class="press-article"><h2>${escape(group.title)} <small>${group.rows.length} 处</small></h2>${rows}</section>`;
+    const gloss = group.rows.find(item => item.notes.press)?.notes.press;
+    return `<details class="press-family"><summary><span lang="en">${escape(group.title)}</span>
+      <small>${escape(group.forms.join(' · '))}</small><span>${escape(shortGloss(gloss))}</span>
+      <small>${group.rows.length} 处</small></summary>${rows}</details>`;
+  }).join('');
+  $('#records-list').innerHTML = html || `<div class="empty-collection"><p>${$('#record-search').value ? '没有匹配的内容。' : reviewFilter ? '暂无待复习的词条。' : review ? '这个词库还没有词条。' : '这里还没有证据摘录。'}</p><button class="quiet-button" data-view="library">返回文档库</button></div>`;
+}
+
+// Existing entries and PDF highlights may have no gloss. Look up only what the reader opens.
+$('#records-list').addEventListener('toggle', async event => {
+  if (space !== 'press' || view !== 'desk' || !event.target.open || event.target.matches('.press-family')) return;
+  const note = event.target.querySelector('[data-lookup]');
+  if (!note) return;
+  const item = extracts.find(i => i.id === note.dataset.lookup);
+  if (!item) return;
+  const entry = await readingLookup(entryTerm(item, pressIndex), pressIndex).catch(() => null);
+  note.textContent = entry?.value || '可编辑词条补充释义。';
+  if (entry) delete note.dataset.lookup;
+}, true);
+
+async function collectHighlights() {
+  const keys = new Set(extracts.map(extractKey)), additions = [];
+  for (const doc of documents) for (const block of doc.blocks) {
+    for (const mark of block.markup || []) {
+      if (mark.kind !== 'highlight') continue;
+      const term = highlightedTerm(block.text, mark.start, mark.end, pressIndex);
+      const original = { docId:doc.id, blockId:block.id, page:block.page, text:block.text.slice(mark.start, mark.end), offset:mark.start };
+      if (keys.has(extractKey(original))) continue;
+      const item = makeExtract(doc, { blockId:block.id, page:block.page, ...term }, space, '', block);
+      if (!item || keys.has(extractKey(item))) continue;
+      keys.add(extractKey(item)); additions.push(item);
+    }
+  }
+  if (!additions.length) return toast('当前空间可提取的 PDF 高亮均已收录。');
+  const target = activeBook || defaultBook.id;
+  if (!await confirmRemoval('收录 PDF 高亮？', `把外刊精读中已识别的 ${additions.length} 处新高亮连同原句存入「${bookTitle(target)}」。保留原有标注，不调用模型。`, '收录')) return;
+  const rows = extracts;
+  for (const item of additions) item.bookId = target;
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction('extracts', 'readwrite');
+    tx.oncomplete = resolve;
+    tx.onabort = () => reject(tx.error || new Error('词卡未能保存。'));
+    for (const item of additions) tx.objectStore('extracts').add(item);
+  });
+  rows.unshift(...additions);
+  if (rows !== extracts) return;
+  reviewFilter = false; deskScope = ''; $('#record-search').value = '';
+  refreshVocabulary(); updateCounts(); renderDesk(); toast(`已收录 ${additions.length} 个词条。`);
+}
+
+async function handleDesk(button) {
+  const action = button.dataset.deskAction;
+  if (space === 'press' && ['words','contexts'].includes(action)) {
+    deskView = action;
+    renderDesk();
+    $('#desk-tools .desk-views [aria-pressed="true"]').focus({ preventScroll:true });
+    return;
+  }
+  if (space === 'press' && ['new-book','rename-book','remove-book'].includes(action)) return manageBook(action);
+  if (action === 'pending') { reviewFilter = !reviewFilter; renderDesk(); $('#desk-tools [data-desk-action=pending]')?.focus(); return; }
+  if (action === 'collect' && space === 'press') return collectHighlights();
+  const item = extracts.find(row => row.id === button.dataset.item);
+  if (!item) return;
+  if (action === 'edit') return beginExtract(item);
+  if (action === 'copy') {
+    await navigator.clipboard.writeText(item.text + '\n——' + [item.docTitle,item.location].filter(Boolean).join(' · '));
+    return toast('已复制原文和出处。');
+  }
+  if (action === 'source') {
+    closeTermPeek();
+    await openDocument(item.docId);
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    if (view !== 'reader' || active?.id !== item.docId) return;
+    readingTools.restoreFocus();
+    const selected = resolvePdfSelection(active, item);
+    await jumpToSource(selected.blockId, { docId:item.docId, selected, extract: true, contexts:[{ id:selected.blockId, text:item.text, page:item.page }] }, false);
+    return;
+  }
+  const rows = extracts;
+  if (action === 'master') {
+    const changed = { ...item, mastered: !item.mastered };
+    await storage('extracts','put',changed);
+    rows[rows.indexOf(item)] = changed;
+  } else if (action === 'remove') {
+    if (!await confirmRemoval('移除这条摘录？','仅移除此条摘录和附注，原文和高亮会保留。')) return;
+    await storage('extracts','delete',item.id);
+    removeRow(rows,item.id);
+    textHighlights.schedule();
+  }
+  if (rows === extracts) { refreshVocabulary(); updateCounts(); renderDesk(); }
+}
+
+function exportDesk() {
+  const items = deskItems();
+  if (!items.length) return toast('没有可导出的内容。');
+  const url = URL.createObjectURL(new Blob([extractMarkdown(items, space)], { type:'text/markdown;charset=utf-8' }));
+  const link = document.createElement('a');
+  link.href = url; link.download = `CleverRead-${spaces[space].desk}.md`;
+  link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function showArchivedRecord(record) {
+  const dialog = document.createElement('dialog');
+  dialog.className = 'modal confirm-content';
+  dialog.innerHTML = `<h2>${escape(record.docTitle)}</h2><p>原文已移除</p><pre></pre><form method="dialog"><button class="button primary">关闭</button></form>`;
+  dialog.querySelector('pre').textContent = exportMarkdown([record], []);
+  dialog.addEventListener('close', () => dialog.remove(), { once:true });
+  document.body.append(dialog); openDialog(dialog);
+}
+
 function renderCollection() {
+  $('#desk-tools').hidden = view !== 'desk';
+  $('#collection-view .eyebrow').textContent = spaces[space].name;
+  $('#record-search').placeholder = view !== 'desk' ? '搜索术语、问题或文档' : space === 'press' ? '搜索单词、原句或释义' : '搜索摘录、笔记或文档';
+  $('#record-search').setAttribute('aria-label', $('#record-search').placeholder);
+  if (view === 'desk') return renderDesk();
   $('#collection-title').textContent = view === 'terms' ? '我的术语本' : '阅读记录';
   $('#collection-description').textContent = view === 'terms' ? '记住概念，也保留它出现的语境。' : '保存的疑问与解读，随时回到原文。';
   const query = $('#record-search').value.toLowerCase().trim();
@@ -1353,6 +2064,15 @@ function setSelection(value, range, inline = false) {
   workspaceLayout?.cancelPromotion();
   closeTermPeek();
   const text = normalizeText(value.text);
+  if (space === 'press' && range && value.blockId) {
+    const block = range.startContainer.parentElement?.closest('[data-block]');
+    if (block?.dataset.block === value.blockId) {
+      const prefix = document.createRange();
+      prefix.selectNodeContents(block); prefix.setEnd(range.startContainer, range.startOffset);
+      const raw = prefix.toString() + range.toString().match(/^\s*/)[0];
+      value = { ...value, offset: normalizeText(raw).length + (/\s$/.test(raw) && raw.trim() ? 1 : 0) };
+    }
+  }
   if (!text) return false;
   if (text.length > 8000) { toast('选区过长，请选择不超过 8000 字的一段内容。'); return false; }
   if (inline) {
@@ -1426,7 +2146,7 @@ function showNativeSelection(event) {
   const range = native.getRangeAt(0);
   const start = blockForNode(range.startContainer), end = blockForNode(range.endContainer);
   if (!start?.block) return;
-  const inline = active.type === 'pdf' && settings.clickAssist;
+  const inline = (space === 'press' || active.type === 'pdf') && settings.clickAssist;
   if (!setSelection({ text: native.toString(), blockId: start.block.id, endBlockId: end?.block?.id, page: start.block.page }, range, inline)) return;
   if (inline) showInlineExplanation(range, event);
   else showSelectionTools(range);
@@ -1448,7 +2168,7 @@ $('#document-content').addEventListener('pointerup', event => {
   if (event.button === 0) showNativeSelection(event);
 });
 document.addEventListener('keyup', event => {
-  if (event.key === 'Shift' && view === 'reader' && active?.type === 'pdf') showNativeSelection(event);
+  if (event.key === 'Shift' && view === 'reader' && (space === 'press' || active?.type === 'pdf')) showNativeSelection(event);
 });
 
 $('#document-content').addEventListener('keydown', event => {
@@ -1499,7 +2219,7 @@ $('#document-content').addEventListener('click', async event => {
   try { prefix.setEnd(caret.startContainer, caret.startOffset); } catch { return; }
   const offset = prefix.toString().length;
   let part = selectionAt(element.textContent, offset, selectMode);
-  if (selectMode === 'word' && !found.element.classList.contains('pdf-page')) {
+  if (space !== 'press' && selectMode === 'word' && !found.element.classList.contains('pdf-page')) {
     const inline = event.target.closest('[data-term]');
     if (inline) {
       const pre = document.createRange(); pre.selectNodeContents(element); pre.setEndBefore(inline);
@@ -1515,8 +2235,17 @@ $('#document-content').addEventListener('click', async event => {
   if (!part?.text) return;
   const joined = selectMode === 'word' && element.closest('.textLayer') ? pdfWordAcrossRuns(element, offset) : null;
   const range = joined?.range || rangeForOffsets(element, part.start, part.end);
-  const inline = selectMode === 'word' || active.type === 'pdf';
-  if (!setSelection({ text: joined?.text || part.text, blockId: found.block.id, page: found.block.page }, range, inline)) return;
+  const inline = space === 'press' || selectMode === 'word' || active.type === 'pdf';
+  const selected = { text: joined?.text || part.text, blockId: found.block.id, page: found.block.page };
+  if (space === 'press' && selectMode === 'word' && range && !joined) {
+    const phrase = phraseAt(element.textContent, part.start, pressIndex, vocabulary);
+    const expanded = phrase && rangeForOffsets(element, phrase.start, phrase.end);
+    if (expanded && setSelection({ ...selected, text:phrase.text }, expanded, true)) {
+      termPeek.other = { selected, range };
+      return showInlineExplanation(expanded, event);
+    }
+  }
+  if (!setSelection(selected, range, inline)) return;
   if (inline && range) showInlineExplanation(range, event);
   else showSelectionTools(range);
 });
@@ -1563,12 +2292,12 @@ async function saveCachedExplanation(key, result, docId, kind) {
 async function briefFor(doc, selected, contexts, controller, force, onPartial) {
   if (!modelReady()) return localExplanation(doc, selected, 'explain', contexts);
   const connection = { profileId: settings.profileId || undefined, endpoint: settings.endpoint, model: settings.model, apiKey };
-  const key = await explanationKey({ kind: 'brief', doc, selected, contexts, model: [connection.endpoint, connection.model, connection.profileId || ''], depth: 'brief' });
+  const key = await explanationKey({ kind: space === 'press' ? 'press-v1' : 'brief', doc, selected, contexts, model: [connection.endpoint, connection.model, connection.profileId || ''], depth: 'brief' });
   const cached = force ? null : await loadCachedExplanation(key);
   controller.signal.throwIfAborted();
   if (cached) return cached;
   const requestSelection = { ...selected }; delete requestSelection.image;
-  const response = await fetch('/api/answer', { method: 'POST', signal: controller.signal, headers: apiHeaders(), body: JSON.stringify({ ...connection, brief: true, stream: true, action: 'explain', selected: requestSelection, documentTitle: doc.title, contexts }) });
+  const response = await fetch('/api/answer', { method: 'POST', signal: controller.signal, headers: apiHeaders(), body: JSON.stringify({ ...connection, press: space === 'press', brief: true, stream: true, action: 'explain', selected: requestSelection, documentTitle: doc.title, contexts }) });
   let raw = '';
   const result = await readAnswerStream(response, delta => { raw += delta; onPartial(partialAnswer(raw)); });
   controller.signal.throwIfAborted();
@@ -1578,13 +2307,14 @@ async function briefFor(doc, selected, contexts, controller, force, onPartial) {
 
 async function explanationFor(doc, selected, action, question, contexts, requestHistory, controller, force = false, onDelta = null) {
   const requestSelection = { ...selected }; delete requestSelection.image;
-  const cacheKey = JSON.stringify([doc.id, requestSelection, action, question, contexts, settings.depth, settings.enabled, settings.endpoint, settings.model, settings.profileId, settings.vision, requestHistory]);
-  const persistentKey = modelReady() ? await explanationKey({ kind: 'full:' + action + ':' + question, doc, selected, contexts, model: modelIdentity(), depth: settings.depth, history: requestHistory }) : null;
+  const press = space === 'press' && !selected.includeImage && !selected.quotes?.length && action !== 'logic';
+  const cacheKey = JSON.stringify([press, doc.id, requestSelection, action, question, contexts, settings.depth, settings.enabled, settings.endpoint, settings.model, settings.profileId, settings.vision, requestHistory]);
+  const persistentKey = modelReady() ? await explanationKey({ kind: (press ? 'press-full:' : 'full:') + action + ':' + question, doc, selected, contexts, model: modelIdentity(), depth: settings.depth, history: requestHistory }) : null;
   let result = force ? null : persistentKey ? await loadCachedExplanation(persistentKey) : answerCache.get(cacheKey);
   controller.signal.throwIfAborted();
   if (!result) {
     if (modelReady()) {
-      const response = await fetch('/api/answer', { method: 'POST', signal: controller.signal, headers: apiHeaders(), body: JSON.stringify({ profileId: settings.profileId || undefined, endpoint: settings.endpoint, model: settings.model, apiKey, vision: settings.vision, stream: !!onDelta, image: selected.includeImage ? selected.image : undefined, action, question, depth: settings.depth, selected: requestSelection, documentTitle: doc.title, contexts, history: requestHistory }) });
+      const response = await fetch('/api/answer', { method: 'POST', signal: controller.signal, headers: apiHeaders(), body: JSON.stringify({ profileId: settings.profileId || undefined, endpoint: settings.endpoint, model: settings.model, apiKey, vision: settings.vision, press, stream: !!onDelta, image: selected.includeImage ? selected.image : undefined, action, question, depth: settings.depth, selected: requestSelection, documentTitle: doc.title, contexts, history: requestHistory }) });
       if (onDelta) result = await readAnswerStream(response, onDelta);
       else { const data = await response.json(); if (!response.ok) throw new Error(data.error || '模型请求失败。'); result = data.result; }
     } else result = localExplanation(doc, selected, action, contexts);
@@ -1607,22 +2337,28 @@ async function finishPromotedPeek(state) {
   const record = { id: crypto.randomUUID(), parentId: null, docId: state.docId, docTitle: active.title, selected: state.selected, question: '', action: 'explain', contexts: state.contexts, result: state.result, depth: state.depth, createdAt: Date.now(), starred: false };
   try {
     await storage('records', 'put', record);
-    records.unshift(record); updateCounts();
+    shelfFor(record.docId).records.unshift(record); updateCounts();
     if (state.panelGeneration !== requestGeneration || active.id !== state.docId) return;
     currentRecord = record;
     history = conversationHistory(record, records);
     renderAssistant(); $('#assistant-body').scrollTop = 0; rememberReader();
-    if (state.result.briefOnly && !state.focusQuestion) await ask('explain');
+    if (state.result.briefOnly && !state.focusQuestion && space !== 'press') await ask('explain');
   } catch { if (state.panelGeneration === requestGeneration) { failedRequest = { action: 'explain', question: '', surface: 'panel', docId: state.docId, message: '无法保存阅读记录，请检查本机存储空间后重试。' }; renderAssistant(); } }
 }
 
-async function askTermPeek(force = false) {
+async function askTermPeek(force = false, useAI = false, wide = false) {
   const state = termPeek;
   if (!state) return;
+  if (space === 'press') {
+    if (!useAI) return lookupPress(state);
+    if (state.pending) return;
+    if (!modelReady()) { showSettings('models'); return; }
+    state.selected.wide = wide;
+  }
   state.controller?.abort();
   const controller = new AbortController(); state.controller = controller;
   state.pending = true; state.error = ''; state.result = null; state.depth = settings.depth;
-  state.contexts = retrieveContext(active, state.selected, '', 4);
+  state.contexts = space === 'press' ? [pressContext(active, state.selected, wide)] : retrieveContext(active, state.selected, '', 4);
   renderTermPeek();
   try {
     if (settings.enabled && !modelReady()) throw new Error('请在模型连接中补充模型信息或密钥。');
@@ -1644,6 +2380,7 @@ async function askTermPeek(force = false) {
 async function promoteTermPeek(focusQuestion = false) {
   const state = termPeek;
   if (!state || active.id !== state.docId) return;
+  if (space === 'press' && !modelReady()) { showSettings('models'); return; }
   expandNoteForm = focusQuestion;
   const origin = { rect: $('#term-peek').getBoundingClientRect(), content: $('#term-peek').cloneNode(true), trigger: state.trigger };
   closeTermPeek(true, false, false);
@@ -1653,6 +2390,10 @@ async function promoteTermPeek(focusQuestion = false) {
     state.controller?.abort(); panel = 'search';
     workspaceLayout.promoteAssistant(origin); renderAssistant(); $('#margin-query').focus({ preventScroll:true });
     return;
+  }
+  if (space === 'press' && !state.result) {
+    workspaceLayout?.promoteAssistant(origin, { focusQuestion: true }); renderAssistant();
+    $('#question').focus({ preventScroll: true }); return;
   }
   state.promoted = true; state.focusQuestion = focusQuestion; state.panelGeneration = requestGeneration;
   workspaceLayout?.promoteAssistant(origin, { focusQuestion });
@@ -1724,7 +2465,8 @@ async function ask(action, question = '', surface = 'panel', force = false) {
   $('#question-status').textContent = '正在生成…';
   const selected = candidate;
   const doc = active;
-  const contexts = quotedContexts(doc, selected, question);
+  const press = space === 'press' && !selected.includeImage && !selected.quotes?.length && action !== 'logic';
+  const contexts = press ? [pressContext(doc, selected, selected.wide)] : quotedContexts(doc, selected, question);
   panel = 'explain';
   setPressed('[data-panel]', b => b.dataset.panel === panel);
   $('#selection-tools').classList.add('hidden');
@@ -1740,7 +2482,8 @@ async function ask(action, question = '', surface = 'panel', force = false) {
     updateComposer();
   }
   const parent = records.find(record => record.id === parentId);
-  const requestHistory = action === 'ask' ? conversationHistory(parent, records) : [];
+  const requestHistory = action !== 'ask' ? [] :
+    press ? pressHistory(conversationTurns(parent, records)) : conversationHistory(parent, records);
   try {
     requestController = new AbortController();
     const result = await explanationFor(doc, selected, action, question, contexts, requestHistory, requestController, force, delta => {
@@ -1752,7 +2495,7 @@ async function ask(action, question = '', surface = 'panel', force = false) {
     const record = { ...liveTurn.record, result };
     liveTurn = null;
     await storage('records', 'put', record);
-    records.unshift(record);
+    shelfFor(record.docId).records.unshift(record);
     if (generation !== requestGeneration || active.id !== doc.id) { updateCounts(); return; }
     currentRecord = record;
     requestPending = false;
@@ -1781,6 +2524,7 @@ async function ask(action, question = '', surface = 'panel', force = false) {
 async function showRecord(id) {
   const record = records.find(r => r.id === id);
   if (!record) return;
+  if (!documents.length) return showArchivedRecord(record);
   if (documents.some(d => d.id === record.docId) && record.docId !== readerDocumentId) await openDocument(record.docId);
   else if (!readerDocumentId) await openDocument(active?.id || documents[0].id);
   view = 'reader'; updateView();
@@ -1808,6 +2552,20 @@ async function locateSelection() {
   if (source) await jumpToSource(source.id, { docId: active.id, selected: selection, contexts });
 }
 
+function highlightSource(element, needle, offset) {
+  if (!element || !needle || !globalThis.Highlight || !CSS.highlights) return null;
+  const text = element.textContent;
+  const exact = Number.isInteger(offset) && offset >= 0 && text.startsWith(needle, offset);
+  const at = exact ? offset : text.indexOf(needle);
+  if (at < 0 || (!exact && text.indexOf(needle, at + 1) >= 0)) return null;
+  const range = rangeForOffsets(element, at, at + needle.length);
+  if (!range) return null;
+  const highlight = new Highlight(range);
+  CSS.highlights.set('source-link', highlight);
+  setTimeout(() => { if (CSS.highlights.get('source-link') === highlight) CSS.highlights.delete('source-link'); }, 3500);
+  return range;
+}
+
 async function jumpToSource(id, record = currentRecord, returning = true) {
   const source = record?.contexts.find(c => c.id === id);
   if (!source) return;
@@ -1821,13 +2579,10 @@ async function jumpToSource(id, record = currentRecord, returning = true) {
     page.scrollIntoView({ block: 'start', behavior: scrollBehavior() });
     await renderPdfPage(page);
     const layer = page.querySelector('.textLayer');
-    const text = layer?.textContent || '';
-    const needle = source.text;
-    const at = text.indexOf(needle);
-    if (at >= 0 && text.indexOf(needle, at + 1) < 0 && globalThis.Highlight && CSS.highlights) {
-      const range = rangeForOffsets(layer, at, at + needle.length);
-      if (range) { CSS.highlights.set('source-link', new Highlight(range)); setTimeout(() => CSS.highlights.delete('source-link'), 3500); }
-    } else { page.classList.add('source-flash'); setTimeout(() => page.classList.remove('source-flash'), 3000); toast('已定位到原文页面；当前排版无法精确对应句子。'); }
+    if (!highlightSource(layer, source.text)) {
+      page.classList.add('source-flash'); setTimeout(() => page.classList.remove('source-flash'), 3000);
+      toast('已定位到原文页面，当前排版无法精确对应句子。');
+    }
     return;
   }
   const elements = $$('#document-content [data-block]');
@@ -1836,6 +2591,16 @@ async function jumpToSource(id, record = currentRecord, returning = true) {
   ) || $(`#document-content [data-page="${Number(source.page)}"]`)));
   if (element?.closest('details')) element.closest('details').open = true;
   if (element) {
+    if (record.extract) {
+      const range = highlightSource(element, source.text, record.selected.offset);
+      const scroll = $('#reading-scroll');
+      const rect = range?.getBoundingClientRect() || element.getBoundingClientRect();
+      const margin = Math.max(20, (scroll.clientHeight - rect.height) / 2);
+      scroll.scrollTop += rect.top - scroll.getBoundingClientRect().top - margin;
+      if (source.page && pdfMode === 'reflow') reflowJump = { page: source.page, top: scroll.scrollTop };
+      updateProgress();
+      if (range) return;
+    }
     element.scrollIntoView({ behavior: scrollBehavior(), block: 'center' }); element.classList.add('source-flash');
     setTimeout(() => element.classList.remove('source-flash'), 3000);
   }
@@ -1922,11 +2687,10 @@ function previewAppearance() {
   applyTheme($('input[name="reading-theme"]:checked')?.value || settings.theme, $('input[name="reading-style"]:checked')?.value || settings.style, $('#reading-motion').checked);
 }
 $$('input[name="reading-theme"]').forEach(input => input.addEventListener('change', previewAppearance));
-$$('input[name="reading-style"]').forEach(input => input.addEventListener('change', () => {
-  if (!input.checked) return;
-  $$('input[name="reading-theme"]').forEach(radio => radio.checked = radio.value === styleThemes[input.value]);
+$('.style-choices').addEventListener('change', event => {
+  if (!event.target.matches('input[name="reading-style"]:checked')) return;
   previewAppearance(); moveStyleFrame();
-}));
+});
 $('#reading-motion').addEventListener('change', previewAppearance);
 new ResizeObserver(moveStyleFrame).observe($('.style-choices'));
 
@@ -1984,11 +2748,12 @@ function importProgress(text, page, total) {
 
 async function saveDocument(doc) {
   if (libraryState.filter.startsWith('category:')) doc.category = libraryState.filter.slice(9);
-  await storage('documents', 'put', doc);
+  await storeMembership(doc, space, true);
+  library.index.set(doc.id, space);
   documents.unshift(doc);
   closeDialog($('#import-dialog'));
   await openDocument(doc.id, false);
-  toast('文档已加入阅读空间。');
+  toast(`文档已加入「${spaces[space].name}」。`);
 }
 
 async function choosePdfOutline(file) {
@@ -2098,7 +2863,7 @@ document.addEventListener('click', () => {
 $('#question').addEventListener('input', () => { clearTimeout(scrollTimer); scrollTimer = setTimeout(() => rememberReader(), 500); });
 $('#library-search').addEventListener('input', event => { libraryState.query = event.target.value; libraryState.scrollTop = 0; renderLibrary(); persistLibrary(); });
 $('#library-view').addEventListener('scroll', () => { if (view === 'library') { libraryState.scrollTop = $('#library-view').scrollTop; persistLibrary(); } }, { passive: true });
-$('#document-list').addEventListener('change', async event => {
+$('#library-view').addEventListener('change', async event => {
   const id = event.target.dataset.categoryDocument, doc = documents.find(doc => doc.id === id);
   if (!doc) return;
   const previous = doc.category; doc.category = categoryName(event.target.value);
@@ -2173,10 +2938,11 @@ $('#reading-scroll').addEventListener('scroll', () => {
   scrollTimer = setTimeout(() => rememberReader(), 350);
 }, { passive: true });
 
-async function confirmRemoval(title, message) {
+async function confirmRemoval(title, message, confirmText = '移除') {
   const dialog = document.createElement('dialog');
   dialog.className = 'modal confirm-content';
   dialog.innerHTML = `<h2>${escape(title)}</h2><p>${escape(message)}</p><div class="modal-actions"><button class="button secondary" value="cancel">取消</button><button class="button primary" value="remove">移除</button></div>`;
+  dialog.querySelector('[value="remove"]').textContent = confirmText;
   document.body.append(dialog); openDialog(dialog);
   return new Promise(resolve => {
     dialog.addEventListener('click', e => { const button = e.target.closest('button'); if (button) closeDialog(dialog, button.value); });
@@ -2189,6 +2955,7 @@ async function changePdfMode(mode, page = visiblePdfPage) {
   if (active.type !== 'pdf' || mode === pdfMode) return;
   stopRequest(); clearSelection(); currentRecord = null;
   pdfMode = mode;
+  syncReread();
   const teardown = teardownPdf(), generation = renderingGeneration;
   await teardown;
   if (generation !== renderingGeneration) return;
@@ -2229,6 +2996,27 @@ document.addEventListener('click', async event => {
   if (button.closest('.document-menu')) button.closest('.document-menu').hidePopover();
   try {
     if (button.dataset.close) { if (importing && button.dataset.close === 'import-dialog') return toast('正在解析文档，请稍候。'); await closeDialog($('#' + button.dataset.close)); return; }
+    if (button.dataset.space) return await switchSpace(button.dataset.space);
+    if (button.dataset.action === 'press-stats') {
+      const detail = $('#press-coverage');
+      detail.hidden = !detail.hidden;
+      button.setAttribute('aria-expanded', String(!detail.hidden));
+      return;
+    }
+    if (button.dataset.deskAction) return await handleDesk(button);
+    if (button.dataset.action === 'press-alternative' && termPeek?.other) {
+      const { other, selected, range } = termPeek;
+      if (setSelection(other.selected, other.range, true)) {
+        termPeek.other = { selected, range };
+        showInlineExplanation(other.range, event);
+        $('#term-peek [data-action="press-alternative"]')?.focus({ preventScroll:true });
+      }
+      return;
+    }
+    if (button.dataset.action === 'more-senses' && termPeek) { termPeek.showFull = !termPeek.showFull; return renderTermPeek(); }
+    if (button.dataset.action === 'press-ai' && space === 'press') return await askTermPeek(false, true, button.dataset.wide === 'yes');
+    if (button.dataset.action === 'extract') return beginExtract();
+    if (button.dataset.action === 'export' && view === 'desk') return exportDesk();
     if (button.dataset.libraryFilter) { navigateView('library'); libraryState.filter = button.dataset.libraryFilter; libraryState.scrollTop = 0; $('#library-view').scrollTop = 0; renderLibrary(); persistLibrary(); return; }
     if (button.hasAttribute('data-text-chapter')) { gotoTextChapter(button.dataset.textChapter); return; }
     if (button.dataset.view) { navigateView(button.dataset.view); return; }
@@ -2261,9 +3049,9 @@ document.addEventListener('click', async event => {
     if (button.dataset.followup) { await ask('ask', button.dataset.followup); return; }
     if (button.dataset.deleteDocument) {
       const doc = documents.find(d => d.id === button.dataset.deleteDocument);
-      if (await confirmRemoval('移除这份文档？', `“${doc.title}”将从此浏览器移除。阅读记录会保留，但无法再跳转原文。`)) {
+      if (await confirmRemoval('移除这份文档？', `“${doc.title}”将从此浏览器移除。阅读记录、摘录和卡片会保留，但无法再跳转原文。`)) {
         outlineSidebar?.remove(doc);
-        await storage('documents', 'delete', doc.id); documents = documents.filter(d => d.id !== doc.id);
+        await storage('documents', 'delete', doc.id); removeRow(documents, doc.id);
         await storage('outlines', 'delete', doc.id);
         await storage('highlights', 'delete', doc.id); textHighlights.remove(doc.id);
         await storage('readingStates', 'delete', doc.id); readerSessions.delete(doc.id);
@@ -2274,7 +3062,7 @@ document.addEventListener('click', async event => {
     }
     if (button.dataset.deleteRecord) {
       if (await confirmRemoval('移除这条阅读记录？', '移除后，该记录也会从术语本中消失。可先导出备份。')) {
-        await storage('records', 'delete', button.dataset.deleteRecord); records = records.filter(r => r.id !== button.dataset.deleteRecord);
+        await storage('records', 'delete', button.dataset.deleteRecord); removeRow(records, button.dataset.deleteRecord);
         if (currentRecord?.id === button.dataset.deleteRecord) currentRecord = null;
         if (searchRecord?.id === button.dataset.deleteRecord) searchRecord = null;
         updateCounts(); renderCollection();
@@ -2306,7 +3094,10 @@ document.addEventListener('click', async event => {
       featuredDocumentId = filtered[(index + direction + filtered.length) % filtered.length].id;
       renderFeatured(filtered, direction);
     }
-    else if (action === 'import') { $('#import-progress').classList.add('hidden'); openDialog($('#import-dialog')); }
+    else if (action === 'import') {
+      $('#import-dialog .eyebrow').textContent = `添加到 · ${spaces[space].name}`;
+      $('#import-progress').classList.add('hidden'); openDialog($('#import-dialog'));
+    }
     else if (action === 'settings') showSettings(button.closest('.assistant-panel') ? 'models' : 'reading');
     else if (action === 'models') showSettings('models');
     else if (action === 'locate-selection') await locateSelection();
@@ -2331,6 +3122,10 @@ document.addEventListener('click', async event => {
     }
     else if (action === 'text-only' && selection?.hasText) { setSelection({ ...selection, includeImage: false }); renderAssistant(); toast('接下来的提问只发送选区文字。'); }
     else if (action === 'slide-previous' || action === 'slide-next') slideReader.jump(slideReader.current + (action === 'slide-next' ? 1 : -1), scrollBehavior());
+    else if (action === 'explain' && space === 'press' && button.closest('#selection-tools') && selectionRange) {
+      const range = selectionRange;
+      if (setSelection(selection, range, true)) showInlineExplanation(range, event);
+    }
     else if (action === 'explain' || action === 'logic') await ask(action);
     else if (action === 'highlight') {
       await textHighlights.toggle(selectionRange);
@@ -2398,6 +3193,8 @@ window.addEventListener('resize', () => {
 });
 
 async function init() {
+  $('.style-choices').insertAdjacentHTML('beforeend', Object.entries(readingStyles).map(([key, style]) =>
+    `<label class="style-choice"><input type="radio" name="reading-style" value="${key}"><span class="style-preview preview-${key}" aria-hidden="true"><b>Aa.</b><i></i><em>01 — READ</em></span><strong>${style.name}</strong><small>${style.description}</small></label>`).join(''));
   fetch('/api/capabilities').then(response => response.json()).then(({ platform, presentations }) => {
     const support = $('#presentation-support');
     if (platform === 'darwin') support.textContent = presentations.available ? 'PDF 最大 200 MB、2000 页，PPT 最多 300 张。支持在 Mac 上直接导入 PPT / PPTX；旧版 Word .doc 请先另存为 .docx。' : 'PDF 最大 200 MB、2000 页。PPT 导入需要本机安装 Chrome、Chromium 或 Edge；也可先将课件导出为 PDF。';
@@ -2405,6 +3202,9 @@ async function init() {
   applyTheme();
   hydrateIcons();
   textHighlights = new TextHighlights({ root: $('#document-content'), button: $('#selection-highlight'), getDocument: () => active,
+    showMarks: () => rereadMode() === 'normal',
+    getWordMarks: () => space === 'press' && rereadMode() !== 'clean' ? extracts.filter(i => i.docId === active?.id && i.anchors?.length)
+      .map(i => ({ word: true, anchors: i.anchors })) : [],
     colorButton: $('#highlight-color-toggle'), palette: $('#highlight-colors'), preferenceKey: storagePrefix + '-highlight-color',
     getRange: () => selectionRange, rangeOffsets: rangeForOffsets, save: state => storage('highlights', 'put', state), onMessage: toast,
     onChange: () => { window.getSelection()?.removeAllRanges(); globalThis.CSS?.highlights?.delete('read-selection'); showSelectionTools(selectionRange); },
@@ -2477,10 +3277,10 @@ async function init() {
   try {
     await openStorage();
     let id;
-    try { id = localStorage.getItem(storagePrefix + '-active'); } catch { /* Nonessential preference. */ }
+    try { id = localStorage.getItem(spaceKey('active')); } catch { /* Nonessential preference. */ }
     active = documents.find(doc => doc.id === id) || documents[0];
     // Bring the last document from the previous reader into the new library.
-    if (active?.id === id && !active.readingState) {
+    if (active && active.id === id && !active.readingState) {
       active.lastOpenedAt = active.createdAt || Date.now();
       active.readingState = { id, lastOpenedAt: active.lastOpenedAt, scrollTop: active.scrollTop || 0, scrollLeft: 0 };
       await storage('readingStates', 'put', active.readingState);

@@ -114,6 +114,9 @@
 .reflow-sheet figcaption button { font:inherit; color:var(--ink); background:none; border:0; padding:.35rem 0 .35rem .5rem; cursor:pointer; }
 .reflow-sheet figcaption button:hover { text-decoration:underline; text-underline-offset:.2em; }
 #document-content .reflow-sheet .pdf-page { width:100%; overflow:hidden; background:white; box-shadow:0 0 0 1px #73827644; }
+#document-content .reflow-sheet .pdf-page.pdf-paper-ink { background:var(--reading-paper,var(--paper)); isolation:isolate; box-shadow:none; }
+.reflow-sheet .pdf-paper-ink canvas { mix-blend-mode:multiply; }
+:root[data-theme="graphite"] .reflow-sheet .pdf-paper-ink canvas { mix-blend-mode:screen; filter:invert(1); }
 .reflow-sheet .pdf-page-label { display:none; }
 .reader-controls .return-reflow { display:none; }
 .app-shell[data-immersive="true"] .reading-column:has(#document-content.pdf-pages) .return-reflow { display:inline-flex; margin-right:auto; font-size:12px; }

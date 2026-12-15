@@ -41,7 +41,9 @@ function overlaps(a, b) {
 }
 
 export class TextHighlights {
-  constructor({ root, button, colorButton, palette, preferenceKey, getDocument, getRange, rangeOffsets, save, onSelect, onMessage, onChange }) {
+  constructor({ root, button, colorButton, palette, preferenceKey, getDocument, getRange, rangeOffsets, save, onSelect, onMessage, onChange, getWordMarks = () => [], showMarks = () => true }) {
+    this.getWordMarks = getWordMarks;
+    this.showMarks = showMarks;
     Object.assign(this, { root, button, colorButton, palette, preferenceKey, getDocument, getRange, rangeOffsets, save, onSelect, onMessage, onChange });
     this.states = new Map(); this.ranges = []; this.frame = 0; this.pending = false;
     this.color = 'yellow';
@@ -112,9 +114,10 @@ export class TextHighlights {
   paint() {
     this.ranges = [];
     if (!globalThis.Highlight || !globalThis.CSS?.highlights) return;
-    const marks = this.states.get(this.getDocument()?.id)?.marks || [], roots = this.roots();
+    const marks = this.showMarks() ? this.states.get(this.getDocument()?.id)?.marks || [] : [], roots = this.roots();
     for (const source of roots) source.element.classList.remove('has-text-highlights');
-    for (const mark of marks) for (const anchor of mark.anchors) {
+    const words = [];
+    for (const mark of [...marks, ...this.getWordMarks()]) for (const anchor of mark.anchors) {
       let candidates = roots.filter(source => source.kind === anchor.kind ? source.kind === 'block' ? source.blockId === anchor.blockId : source.page === anchor.page : anchor.page && source.page === anchor.page);
       if (!candidates.length && anchor.kind === 'block' && anchor.page && /^pdf-(?:flow-)?\d+-/.test(anchor.blockId)) {
         const matches = roots.filter(source => source.page === anchor.page && locateTextAnchor(source.element.textContent, anchor));
@@ -124,9 +127,12 @@ export class TextHighlights {
         const offset = locateTextAnchor(source.element.textContent, anchor);
         if (!offset) continue;
         const range = this.rangeOffsets(source.element, offset.start, offset.end);
+        if (mark.word) { if (range) words.push(range); continue; }
         if (range) { this.ranges.push({ id: mark.id, color: highlightColor(mark.color), range, source }); source.element.classList.add('has-text-highlights'); }
       }
     }
+    CSS.highlights.delete('press-word');
+    if (words.length) CSS.highlights.set('press-word', new Highlight(...words));
     CSS.highlights.delete('reader-mark');
     for (const color of highlightColors) {
       const highlight = new Highlight(...this.ranges.filter(item => item.color === color).map(item => item.range)); highlight.priority = 2;

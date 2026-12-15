@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { articleParts, resolvePdfSelection } from '../public/pdf-flow.mjs';
-import { pdfPageText } from '../public/documents.mjs';
+import { articleParts, graphicRegions, resolvePdfSelection } from '../public/pdf-flow.mjs';
+import { locateMarkup, pageMarkup } from '../public/pdf-markup.mjs';
+import { articleBlocks, pdfPageText } from '../public/documents.mjs';
 
 const view = { width: 500, height: 600, scale: 1, userUnit: 1, convertToViewportPoint: (x, y) => [x, 600 - y] };
 const run = (str, x, y, width, em = 12) => ({
@@ -31,6 +32,51 @@ test('legacy quotes keep their text and resolve against the new native paragraph
 });
 
 const analyze = (items, shapes = []) => articleParts(items, shapes, view, pdfPageText);
+
+test('a print title and closely spaced byline above a photo reflow without the browser bands', () => {
+  const print = [
+    run('A newspaper article', 12, 583, 185, 7), run('2026/12/9 10:02', 400, 583, 72, 7),
+    run('https://example.org/reading', 12, 28, 136, 7), run('第 1/10 ⻚', 425, 28, 48, 7)
+  ];
+  const content = [
+    run('A newspaper', 30, 538, 156, 24), run('article', 30, 509, 69, 24),
+    run('The author', 30, 487, 61), run('The first paragraph of the article.', 30, 204, 290)
+  ];
+  const parts = analyze([...print, ...content], [{ box: [42, 130, 420, 374] }]);
+  assert.deepEqual(parts.filter(p => p.kind !== 'print').map(p => p.kind), ['title', 'byline', 'figure', 'body']);
+  assert.deepEqual(articleBlocks({ parts }, 1).map(b => b.text), ['A newspaper article', 'The author', 'The first paragraph of the article.']);
+  assert.equal(analyze([...content, print[2]]).at(-1).text, print[2].str);
+});
+
+test('only thin painted strips inside matching links are treated as wrapped underlines', () => {
+  const OPS = { constructPath: 1, fill: 2 };
+  const Util = { axialAlignedBoundingBox: (input, matrix, box) => input.forEach((n, i) => box[i] = n) };
+  const { links } = pageMarkup([{ subtype: 'Link', rect: [30, 450, 450, 492] }], view);
+  const argsArray = [[420, 124, 450, 125.2], [30, 147, 85, 148.2], [30, 181, 85, 182], [30, 121, 66, 142]]
+    .map(box => [OPS.fill, [[0]], box]);
+  const regions = graphicRegions({ fnArray: [1,1,1,1], argsArray }, { OPS, Util }, view, links);
+  assert.deepEqual(regions.map(s => s.box), [[30, 181, 85, 182], [30, 121, 66, 142]]);
+});
+
+test('PDF highlight and underline follow proportional glyphs and remain separate from user marks', () => {
+  const items = [run('Wiii', 25, 490, 24), run('after', 53, 490, 40)];
+  const { marks } = pageMarkup([
+    { subtype:'Highlight', color:new Uint8Array([255,245,110]), quadPoints:new Float32Array([39,501,49,501,39,487,49,487]) },
+    { subtype:'Popup' }, { subtype:'Underline', rect:[25,487,93,501] }
+  ], view);
+  const ops = { fnArray:[42], argsArray:[[[...'Wiiiafter'].map(unicode => ({ unicode, width: unicode === 'W' ? 1000 : 200 }))]] };
+  const mapping = locateMarkup(items, marks, ops, { showText:42 }, view);
+  const parts = articleParts(items, [], view, pdfPageText, mapping);
+  const [block] = articleBlocks({ parts }, 1);
+  assert.deepEqual(block.markup.map(m => [m.kind, block.text.slice(m.start, m.end)]), [['highlight','iii'], ['underline','Wiii after']]);
+  assert.equal(block.markup[0].color, '#fff56e');
+  assert.equal(pageMarkup([{ subtype:'Ink' }], view), null);
+  assert.equal(locateMarkup(items, [{ box:[0,5,12,20] }], ops, { showText:42 }, view), null);
+});
+
+test('punctuation drawn in a separate font does not gain a space', () => {
+  assert.equal(pdfPageText([run('“Shall we', 30, 500, 65), run('?', 95, 500, 8), run('” he asked.', 103, 500, 72)]), '“Shall we?” he asked.');
+});
 
 test('a short opening heading can share the body size without merging with the following lines', () => {
   const parts = analyze([run('PDF Reading Test', 20, 540, 100), run('Self-attention uses queries, keys and values.', 20, 522, 280)]);

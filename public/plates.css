@@ -103,6 +103,18 @@
 #document-content .reflow-sheet figcaption { justify-content:flex-start; }
 .reflow-sheet figcaption span:first-child { margin-right:auto; }
 #document-content .flow-art { margin-inline:auto; }
+#document-content .pdf-source-highlight {
+  background:color-mix(in srgb,var(--source-color,#ffdf58) 68%,transparent);
+  border-radius:2px; box-decoration-break:clone; -webkit-box-decoration-break:clone;
+}
+:root[data-theme="graphite"] #document-content .pdf-source-highlight { background:color-mix(in srgb,var(--source-color,#ffdf58) 24%,transparent); }
+#document-content .pdf-source-underline {
+  text-decoration:underline var(--source-color,var(--accent)); text-decoration-thickness:.095em; text-underline-offset:.17em;
+}
+#document-content.document-content .flow-byline .document-paragraph {
+  margin:4px 0 22px; color:var(--muted); font:italic 20px/1.5 var(--folio-serif);
+}
+#document-content .flow-byline .document-paragraph::before { content:""; display:inline-block; vertical-align:middle; width:22px; height:2px; margin-right:10px; background:var(--accent); }
 #document-content .flow-figure { margin-bottom:0; }
 .flow-figure figcaption {
   max-width:min(100%,var(--flow-text-measure,calc(var(--body-size,18px) * 40))); margin:6px auto 0;

@@ -1,7 +1,7 @@
 // Conversation lineage is explicit. The same word on another page is a new target.
 export function sameTarget(a, b) {
   if (!a || !b) return false;
-  const key = s => JSON.stringify([s.text, s.blockId ?? null, s.endBlockId ?? s.blockId ?? null, s.page ?? null, s.sourceType ?? null, !!s.includeImage, s.region ? [s.region.x, s.region.y, s.region.w, s.region.h] : null, s.quotes?.map(q => [q.blockId, q.page, q.text, q.region]) || null]);
+  const key = s => JSON.stringify([s.text, s.offset ?? null, s.blockId ?? null, s.endBlockId ?? s.blockId ?? null, s.page ?? null, s.sourceType ?? null, !!s.includeImage, s.region ? [s.region.x, s.region.y, s.region.w, s.region.h] : null, s.quotes?.map(q => [q.blockId, q.page, q.text, q.region]) || null]);
   return key(a) === key(b);
 }
 

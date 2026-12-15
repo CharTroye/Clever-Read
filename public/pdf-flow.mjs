@@ -1,3 +1,5 @@
+import { paragraphMarkup } from './pdf-markup.mjs';
+
 // All boxes use the unscaled page viewport (origin at the top left).
 const union = (a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])];
 const near = (a, b, gap = 0) => a[0] <= b[2] + gap && b[0] <= a[2] + gap && a[1] <= b[3] + gap && b[1] <= a[3] + gap;
@@ -9,7 +11,7 @@ function plainRectangle(path) {
     (path[2] === path[5] && path[4] === path[7] && path[8] === path[11] && path[10] === path[1]);
 }
 
-export function graphicRegions(ops, library, viewport) {
+export function graphicRegions(ops, library, viewport, links = []) {
   const { OPS, Util } = library, stack = [], shapes = [];
   let matrix = viewport.transform, lineWidth = 1, solid = true, paintedText = false;
   for (let i = 0; i < ops.fnArray.length; i++) {
@@ -48,6 +50,13 @@ export function graphicRegions(ops, library, viewport) {
     Util.axialAlignedBoundingBox(bounds, matrix, box);
     const [x, y, r, b] = box;
     if (!box.every(Number.isFinite)) return null;
+    // Safari paints link underlines as one or more filled rectangles. Only
+    // disregard a thin strip when the link rectangle confirms its location.
+    if (path && !stroke && solid && b - y <= 2 && r - x > (b - y) * 3 &&
+        links.some(([left, top, right, bottom]) => x >= left - 1 && r <= right + 1 && y >= top && b <= bottom + 1 &&
+          (y >= bottom - (bottom - top) * .22 ||
+           // A link wrapping to the next line may have a single enclosing rectangle.
+           bottom - top > 24 && (Math.abs(x - left) < 1 || Math.abs(r - right) < 1)))) continue;
     if (!paintedText && !shapes.length && solid && !stroke && plainRectangle(path) && x <= 1 && y <= 1 && r >= viewport.width - 1 && b >= viewport.height - 1) continue;
     const pad = stroke ? Math.max(.6, lineWidth * Math.max(Math.hypot(matrix[0], matrix[1]), Math.hypot(matrix[2], matrix[3])) / 2) : 0;
     const clipped = [Math.max(0, x - pad), Math.max(0, y - pad), Math.min(viewport.width, r + pad), Math.min(viewport.height, b + pad)];
@@ -172,7 +181,23 @@ function preservesCharacters(items, parts) {
   return [...counts.values()].every(value => value === 0);
 }
 
-export function articleParts(items, graphics, viewport, pageText) {
+// Browser-printed headers are identified by the matching URL + page counter
+// in the footer, and a timestamp in the header. Never strip arbitrary small text.
+function printMargins(lines, viewport, em, pageText) {
+  const margins = new Set();
+  const small = lines.filter(line => line.em <= em * .75);
+  const text = line => pageText(line.runs).replace(/\s/g, '');
+  const url = small.find(n => n.y > viewport.height * .92 && /^https?:\/\//i.test(text(n)));
+  if (!url) return margins;
+  const counter = small.find(n => Math.abs(n.y - url.y) < 2 && /^(?:第|page)?\d+(?:\/|of)\d+[页⻚頁]?$/i.test(text(n)));
+  if (!counter) return margins;
+  margins.add(url); margins.add(counter);
+  const stamp = small.find(n => n.y < viewport.height * .06 && /\d+[./-]\d+[./-]\d+.*\d+:\d{2}/.test(text(n)));
+  if (stamp) for (const n of small) if (Math.abs(n.y - stamp.y) < 2 && Math.abs(n.em - stamp.em) < .5) margins.add(n);
+  return margins;
+}
+
+export function articleParts(items, graphics, viewport, pageText, mapped) {
   if (!graphics || items.length > 4500) return null;
   const words = [], drawings = graphics.map(s => ({ ...s, kind: s.rule ? 'rule' : 'figure', labels: [] }));
   for (const run of items) {
@@ -193,7 +218,9 @@ export function articleParts(items, graphics, viewport, pageText) {
     words.push({ box, y, em, run });
   }
   if (!words.length) return null;
-  const em = bodySize(words);
+  // On a short last page the printed URL can be longer than the article text.
+  const interior = words.filter(n => n.y > viewport.height * .06 && n.y < viewport.height * .92);
+  const em = bodySize(interior.length ? interior : words);
   words.sort((a, b) => a.y - b.y || a.box[0] - b.box[0]);
   const lines = [], pairedValues = new Map();
   for (let i = 0; i < words.length;) {
@@ -221,7 +248,9 @@ export function articleParts(items, graphics, viewport, pageText) {
     if (preceding) {
       const larger = Math.max(base.em, preceding.em), smaller = Math.min(base.em, preceding.em);
       const baselineGap = larger > smaller * 1.2 ? larger * .96 : smaller * .68;
-      if (base.y - preceding.y < baselineGap && cells.some(cell => near(cell.box, preceding.box, smaller))) return null;
+      const belowTitle = preceding.em >= em * 1.5 && base.em <= em * 1.1 &&
+        base.box[1] > preceding.box[3] && Math.abs(base.box[0] - preceding.box[0]) <= em;
+      if (!belowTitle && base.y - preceding.y < baselineGap && cells.some(cell => near(cell.box, preceding.box, smaller))) return null;
     }
     if (cells.length > 1 && cells.every(cell => cell.em <= em * 1.1 && /^[A-Z\d ./–-]+$/.test(pageText(cell.runs))) &&
         (base.em <= em * .85 || cells[1].box[0] - cells[0].box[2] < em * 4 || base.y < viewport.height * .09 || base.y > viewport.height * .91)) {
@@ -231,6 +260,7 @@ export function articleParts(items, graphics, viewport, pageText) {
     }
   }
   if (lines.length > 550) return null;
+  const margins = printMargins(lines, viewport, em, pageText);
   const parts = [];
   let last;
   const sequence = ordered([...drawings, ...lines], em);
@@ -240,9 +270,16 @@ export function articleParts(items, graphics, viewport, pageText) {
       last = null; continue;
     }
     const text = node.metadata || pageText(node.runs);
+    if (margins.has(node) && !node.runs.some(run => mapped?.has(run))) {
+      parts.push({ ...node, kind: 'print' });
+      last = null;
+      continue;
+    }
     let kind = lineRole(node, text, em, viewport);
     // A short, isolated opening line may be set in the same face and size as the prose.
     const next = sequence[index + 1];
+    if (last?.kind === 'title' && kind === 'body' && text.length < 75 &&
+        (next?.kind === 'figure' || next?.y - node.y > 2 * em) && !/[。！？.!?]$/.test(text)) kind = 'byline';
     if (!index && kind === 'body' && node.y < viewport.height * .2 && next?.kind === 'line' &&
         next.y - node.y >= node.em * 1.3 && Math.abs(next.box[0] - node.box[0]) <= node.em * .6 &&
         next.box[2] - next.box[0] > 1.5 * (node.box[2] - node.box[0]) && Math.abs(next.em - node.em) < .1 * em &&
@@ -261,10 +298,15 @@ export function articleParts(items, graphics, viewport, pageText) {
       parts.push(last);
     }
   }
-  const result = parts.map(p => p.runs ? { kind: p.kind, text: p.metadata || pageText(p.runs) } : p);
+  const result = parts.map(p => {
+    if (!p.runs) return p;
+    const text = p.metadata || pageText(p.runs);
+    const markup = paragraphMarkup(p.runs, text, mapped);
+    return { kind: p.kind, text, ...(markup.length ? { markup } : {}) };
+  });
   // Source run order can differ from reading order. Check character coverage
   // independently before accepting text, including labels retained in crops.
-  return preservesCharacters(items, result) ? result : null;
+  return result.some(p => p.kind !== 'print' && p.text) && preservesCharacters(items, result) ? result : null;
 }
 
 export function resolvePdfSelection(doc, selected) {

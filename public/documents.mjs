@@ -1,6 +1,7 @@
 import { normalizeText, splitParagraphs } from './core.mjs';
 import { PDF_LIMITS, mergeOutline } from './outline.mjs';
 import { articleParts, graphicRegions, pdfCharacters } from './pdf-flow.mjs';
+import { locateMarkup, pageMarkup } from './pdf-markup.mjs';
 
 let pdfModule;
 export async function pdfLibrary() {
@@ -99,7 +100,8 @@ export function pdfPageText(items, { paragraphs = false } = {}) {
       if (lastGlyph && lastGlyph.transform[5] - y > 1.8 * Math.min(lastGlyph.height, item.height)) lines.push('\n\n');
       lastGlyph = item;
     }
-    line += (line && !joinsCjk(line, str) && !joinedPdfWord(previous, item) && !line.endsWith(' ') && !str.startsWith(' ') ? ' ' : '') + str;
+    const punctuation = /^[,.;:!?%’”)\]}]/u.test(str) || /[(\[“‘]$/u.test(line);
+    line += (line && !punctuation && !joinsCjk(line, str) && !joinedPdfWord(previous, item) && !line.endsWith(' ') && !str.startsWith(' ') ? ' ' : '') + str;
     previous = item; lastY = y;
     if (item.hasEOL && line.trim()) { lines.push(line.trim()); line = ''; }
   }
@@ -133,7 +135,7 @@ export function simplePdfText(items, pageWidth) {
   return !!previous;
 }
 
-export const PDF_FLOW_VERSION = 3;
+export const PDF_FLOW_VERSION = 4;
 export async function pdfReflowSize(page, content) {
   const viewport = page.getViewport({ scale: 1 });
   const { width, height } = viewport;
@@ -142,8 +144,14 @@ export async function pdfReflowSize(page, content) {
     const { items } = content || await page.getTextContent();
     if (page.rotate || !items.some(run => run.str?.trim())) return size;
     const library = await pdfLibrary();
-    const operations = await page.getOperatorList();
-    const parts = articleParts(items, graphicRegions(operations, library, viewport), viewport, pdfPageText);
+    const markup = pageMarkup(await page.getAnnotations({ intent: 'display' }), viewport);
+    if (!markup) return size;
+    const operations = await page.getOperatorList({ annotationMode: library.AnnotationMode.DISABLE });
+    const graphics = graphicRegions(operations, library, viewport, markup.links);
+    if (!graphics) return size;
+    const mapped = locateMarkup(items, markup.marks, operations, library.OPS, viewport);
+    if (!mapped) return size;
+    const parts = articleParts(items, graphics, viewport, pdfPageText, mapped);
     if (parts?.length) { size.reflow = 'article'; size.parts = parts; }
   } catch { /* Keep the complete source page whenever layout inspection fails. */ }
   return size;
@@ -151,8 +159,9 @@ export async function pdfReflowSize(page, content) {
 
 export function articleBlocks(size, page) {
   return size.parts.flatMap((part, i) => {
+    if (part.kind === 'print') return [];
     const text = part.text || part.labels;
-    return text ? [{ id: `pdf-article-${page}-${i}`, section: `第 ${page} 页`, page, text }] : [];
+    return text ? [{ id: `pdf-article-${page}-${i}`, section: `第 ${page} 页`, page, text, ...(part.markup ? { markup: part.markup } : {}) }] : [];
   });
 }
 
